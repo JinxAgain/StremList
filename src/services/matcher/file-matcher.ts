@@ -29,11 +29,36 @@ const VIDEO_EXTENSIONS = new Set([
 
 const SAMPLE_REGEX = /(^|[._\-\s\[])(sample|featurette|trailer|bonus|extra|promo|preview|teaser)([._\-\s\]]|$)/i;
 
+const EXTRAS_DIR_REGEX =
+  /^(?:featurettes?|deleted[\s._-]*scenes?|extras?|extra[\s._-]*features?|bonus(?:es)?|bonus[\s._-]*features?|special[\s._-]*features?|making[\s._-]*of|behind[\s._-]*the[\s._-]*scenes?|interviews?|outtakes?|bloopers?|gag[\s._-]*reels?|samples?|trailers?|promos?|teasers?|previews?|specials?|sps?|ncop|nced|pv|cm|menus?|ost|scans?)$/i;
+
 const EXPLICIT_AD_REGEX =
   /(?:请访问|发布页|扫码|关注公众号|宣传片|广告|片花|解压密码|防封|更多.*(?:电影|资源|高清)|最新电影发布)/i;
 
 const DOMAIN_REGEX =
   /(?:www\.|https?:\/\/|\.com\b|\.net\b|\.cn\b|\.org\b|\.cc\b|\.tv\b|\.vip\b|\.top\b|\.xyz\b|\.me\b)/i;
+
+/**
+ * Returns true if the given directory name represents a dedicated extras/specials folder.
+ * Anchored to the full directory name so release root folders containing "+ Extras" are not excluded.
+ */
+export function isExtrasDirectory(dirName: string): boolean {
+  const trimmed = dirName.trim();
+  if (!trimmed) return false;
+  return EXTRAS_DIR_REGEX.test(trimmed);
+}
+
+/**
+ * Returns true if any parent directory segment in fullPath is a dedicated extras directory.
+ */
+export function isInExtrasDirectory(fullPath: string): boolean {
+  const normalized = fullPath.replace(/\\/g, '/');
+  const segments = normalized.split('/').filter(Boolean);
+  if (segments.length <= 1) return false;
+  // Ignore the trailing filename segment; only inspect directory segments
+  const dirSegments = segments.slice(0, -1);
+  return dirSegments.some(isExtrasDirectory);
+}
 
 function getExtension(filename: string): string {
   const dotIndex = filename.lastIndexOf('.');
@@ -172,19 +197,22 @@ export function isAdOrSampleFile(file: FileItem, targetType?: 'movie' | 'series'
   return false;
 }
 
-export function matchPlayableCandidate<T extends { file: FileItem }>(
+export function matchPlayableCandidate<T extends { file: FileItem; fullPath?: string }>(
   candidates: T[],
   target: MatchTarget
 ): T | null {
-  // 1. Filter video files excluding ads and samples
+  const allowExtras = target.type === 'series' && target.season === 0;
+  const isAllowedPath = (c: T): boolean => allowExtras || !c.fullPath || !isInExtrasDirectory(c.fullPath);
+
+  // 1. Filter video files excluding ads, samples, and extras directories
   let videoCandidates = candidates.filter(
-    (c) => isVideoFile(c.file) && !isAdOrSampleFile(c.file, target.type)
+    (c) => isVideoFile(c.file) && !isAdOrSampleFile(c.file, target.type) && isAllowedPath(c)
   );
 
-  // 2. Resilient fallback: if all video files were filtered out, allow any video >= 20MB
+  // 2. Resilient fallback: if all video files were filtered out, allow any non-extras video >= 20MB
   if (videoCandidates.length === 0) {
     videoCandidates = candidates.filter(
-      (c) => isVideoFile(c.file) && c.file.size >= 20 * 1024 * 1024
+      (c) => isVideoFile(c.file) && c.file.size >= 20 * 1024 * 1024 && isAllowedPath(c)
     );
   }
 
@@ -258,10 +286,22 @@ export function matchPlayableCandidate<T extends { file: FileItem }>(
       }
     }
 
-    // 3. Fallback to fileIdx if provided
+    // Smart strict gate: if an exact filename was requested or the folder already contains
+    // parseable episode files, refuse blind fallback so polling/refresh can wait for the real episode.
+    const hasTargetFilename = Boolean(target.filename && target.filename.trim().length > 0);
+    const hasAnyParsedEpisode = videoCandidates.some((c) => parseSeasonEpisode(c.file.name) !== null);
+    if (hasTargetFilename || (targetEpisode !== undefined && hasAnyParsedEpisode)) {
+      return null;
+    }
+
+    // 3. Fallback to fileIdx if provided (only for unnumbered series files without target.filename)
     if (target.fileIdx !== undefined && target.fileIdx >= 0 && target.fileIdx < candidates.length) {
       const indexed = candidates[target.fileIdx];
-      if (isVideoFile(indexed.file)) {
+      if (
+        isVideoFile(indexed.file) &&
+        !isAdOrSampleFile(indexed.file, target.type) &&
+        isAllowedPath(indexed)
+      ) {
         return indexed;
       }
     }

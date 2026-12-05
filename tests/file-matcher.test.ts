@@ -1,6 +1,9 @@
 import { describe, it, expect } from 'vitest';
 import {
   matchPlayableFile,
+  matchPlayableCandidate,
+  isExtrasDirectory,
+  isInExtrasDirectory,
   FileItem,
   parseSeasonFromText,
   parseSeasonEpisode
@@ -239,5 +242,165 @@ describe('File Matcher Service', () => {
       filename: 'Show.S01E01.720p.mkv'
     });
     expect(match?.name).toBe('Show.S01E01.720p.mkv');
+  });
+
+  it('detects dedicated extras directories without false-positively matching release root folders', () => {
+    const extrasDirs = [
+      'Featurettes',
+      'Deleted Scenes',
+      'Extras',
+      'Bonus',
+      'Bonus Features',
+      'Special Features',
+      'Samples',
+      'Trailers',
+      'Outtakes',
+      'Specials',
+      'SPs',
+      'NCOP',
+      'NCED',
+      'PV',
+      'CM',
+      'Menu',
+      'OST',
+      'Scans'
+    ];
+    for (const dir of extrasDirs) {
+      expect(isExtrasDirectory(dir)).toBe(true);
+      expect(isExtrasDirectory(dir.toLowerCase())).toBe(true);
+    }
+
+    expect(
+      isExtrasDirectory('Community (2009) Season 4 S04 + Extras (1080p BluRay x265 HEVC 10bit AAC 5.1 RCVR)')
+    ).toBe(false);
+    expect(isExtrasDirectory('Season 4')).toBe(false);
+
+    expect(
+      isInExtrasDirectory(
+        "/PikPak/StremList/0164aa/Community (2009) Season 4 S04 + Extras (1080p BluRay x265 HEVC 10bit AAC 5.1 RCVR)/Featurettes/Deleted Scenes/Annie's Appletini.mkv"
+      )
+    ).toBe(true);
+    expect(
+      isInExtrasDirectory(
+        '/PikPak/StremList/0164aa/Community (2009) Season 4 S04 + Extras (1080p BluRay x265 HEVC 10bit AAC 5.1 RCVR)/Community (2009) - S04E12 - Heroic Origins (1080p BluRay x265 RCVR).mkv'
+      )
+    ).toBe(false);
+  });
+
+  it('returns null on partial S04E01..S04E08 + Featurettes listing when targeting S04E12 with or without filename', () => {
+    const baseDir =
+      '/PikPak/StremList/0164aa/Community (2009) Season 4 S04 + Extras (1080p BluRay x265 HEVC 10bit AAC 5.1 RCVR)';
+    const deletedScenes = [
+      "Annie's Appletini.mkv",
+      "Boy, You're Good at That.mkv",
+      'Bring on Summer Winter.mkv',
+      'Dinner Roll Therapy.mkv',
+      'Fake a Heart Attack.mkv',
+      "I Haven't Slept in Three Days.mkv",
+      'I Really Blasted Him.mkv',
+      'Little Annie Adderall.mkv',
+      'Reading My Pun Book.mkv',
+      'Sleep Like A Baby.mkv',
+      "There's Another Cloud.mkv",
+      'This is Your Legacy.mkv',
+      'Why So Sour Kraut.mkv'
+    ];
+    const candidates = [
+      ...Array.from({ length: 8 }, (_, idx) => {
+        const ep = String(idx + 1).padStart(2, '0');
+        const name = `Community (2009) - S04E${ep} - Episode ${ep} (1080p BluRay x265 RCVR).mkv`;
+        return {
+          fullPath: `${baseDir}/${name}`,
+          file: { name, size: 700 * 1024 * 1024, is_dir: false }
+        };
+      }),
+      {
+        fullPath: `${baseDir}/Featurettes/Season 4 - Outtakes.mkv`,
+        file: { name: 'Season 4 - Outtakes.mkv', size: 127 * 1024 * 1024, is_dir: false }
+      },
+      {
+        fullPath: `${baseDir}/Featurettes/Inspector Spacetime - Inspection.mkv`,
+        file: { name: 'Inspector Spacetime - Inspection.mkv', size: 315 * 1024 * 1024, is_dir: false }
+      },
+      {
+        fullPath: `${baseDir}/Featurettes/Adventures in Advanced Puppetry.mkv`,
+        file: { name: 'Adventures in Advanced Puppetry.mkv', size: 476 * 1024 * 1024, is_dir: false }
+      },
+      ...deletedScenes.map((name) => ({
+        fullPath: `${baseDir}/Featurettes/Deleted Scenes/${name}`,
+        file: { name, size: 10 * 1024 * 1024, is_dir: false }
+      }))
+    ];
+
+    // Index 11 in sorted/partial list corresponds to Featurettes/Deleted Scenes/Annie's Appletini.mkv
+    expect(candidates[11].file.name).toBe("Annie's Appletini.mkv");
+
+    const withFilename = matchPlayableCandidate(candidates, {
+      type: 'series',
+      season: 4,
+      episode: 12,
+      fileIdx: 11,
+      filename: 'Community (2009) - S04E12 - Heroic Origins (1080p BluRay x265 RCVR).mkv'
+    });
+    expect(withFilename).toBeNull();
+
+    const withoutFilename = matchPlayableCandidate(candidates, {
+      type: 'series',
+      season: 4,
+      episode: 12,
+      fileIdx: 11
+    });
+    expect(withoutFilename).toBeNull();
+  });
+
+  it('returns null when folder only contains files inside Featurettes or Deleted Scenes (even > 20MB)', () => {
+    const baseDir = '/PikPak/StremList/hash123/Movie + Extras';
+    const candidates = [
+      {
+        fullPath: `${baseDir}/Featurettes/Making Of.mkv`,
+        file: { name: 'Making Of.mkv', size: 475 * 1024 * 1024, is_dir: false }
+      },
+      {
+        fullPath: `${baseDir}/Featurettes/Deleted Scenes/Scene 1.mkv`,
+        file: { name: 'Scene 1.mkv', size: 30 * 1024 * 1024, is_dir: false }
+      }
+    ];
+
+    expect(matchPlayableCandidate(candidates, { type: 'series', season: 4, episode: 12 })).toBeNull();
+    expect(matchPlayableCandidate(candidates, { type: 'movie' })).toBeNull();
+  });
+
+  it('allows matching files inside Specials or Featurettes when targeting season 0', () => {
+    const baseDir = '/PikPak/StremList/hash123/Show S04';
+    const candidates = [
+      {
+        fullPath: `${baseDir}/Featurettes/S00E01 - Adventures in Advanced Puppetry.mkv`,
+        file: { name: 'S00E01 - Adventures in Advanced Puppetry.mkv', size: 475 * 1024 * 1024, is_dir: false }
+      }
+    ];
+
+    const match = matchPlayableCandidate(candidates, { type: 'series', season: 0, episode: 1 });
+    expect(match?.file.name).toBe('S00E01 - Adventures in Advanced Puppetry.mkv');
+  });
+
+  it('skips ad, sample, and extras entries during fileIdx fallback for unnumbered series files', () => {
+    const candidates = [
+      {
+        fullPath: '/PikPak/StremList/h1/Featurettes/Behind the Scenes.mkv',
+        file: { name: 'Behind the Scenes.mkv', size: 100 * 1024 * 1024, is_dir: false }
+      },
+      {
+        fullPath: '/PikPak/StremList/h1/Part_Two.mkv',
+        file: { name: 'Part_Two.mkv', size: 800 * 1024 * 1024, is_dir: false }
+      }
+    ];
+
+    const match = matchPlayableCandidate(candidates, {
+      type: 'series',
+      season: 1,
+      episode: 1,
+      fileIdx: 0
+    });
+    expect(match?.file.name).toBe('Part_Two.mkv');
   });
 });

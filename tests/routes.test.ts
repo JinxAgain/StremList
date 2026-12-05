@@ -4,6 +4,7 @@ import { createApp } from '../src/app.js';
 import { saveConfigToEnv } from '../src/config.js';
 import { parseSeriesId } from '../src/routes/play.js';
 import { OpenListClient } from '../src/services/openlist/client.js';
+import { PlaybackResolver } from '../src/services/openlist/resolver.js';
 
 describe('HTTP Routes & Stremio Addon Protocol', () => {
   const app = createApp();
@@ -141,6 +142,15 @@ describe('HTTP Routes & Stremio Addon Protocol', () => {
 
     expect(res.status).toBe(302);
     expect(res.headers.location).toContain('Cyberpunk.Edgerunners.S02E01.2160p.mkv');
+  });
+
+  it('GET /play/:hash returns 404 when resolver rejects with EPISODE_NOT_FOUND', async () => {
+    vi.spyOn(PlaybackResolver.prototype, 'resolvePlayUrl').mockRejectedValueOnce(new Error('EPISODE_NOT_FOUND'));
+
+    const res = await request(app).get('/play/missinghash123?type=series&id=tt1439629:4:12');
+
+    expect(res.status).toBe(404);
+    expect(res.text).toContain('not found');
   });
 });
 

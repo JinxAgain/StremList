@@ -308,7 +308,7 @@ export class OpenListClient {
       const listRes = await this.http.get('/api/admin/storage/list');
       if (listRes.data?.code === 200 && Array.isArray(listRes.data.data?.content)) {
         const storages = listRes.data.data.content;
-        let anyUpdated = false;
+        let anyFailed = false;
         for (const storage of storages) {
           const is115 =
             (storage.driver && storage.driver.toLowerCase().includes('115')) ||
@@ -332,12 +332,14 @@ export class OpenListClient {
                 const updateRes = await this.http.post('/api/admin/storage/update', item);
                 if (updateRes.data?.code === 200) {
                   console.log(`[OpenList] ✅ Successfully enabled Web Proxy & Local Proxy for 115 storage in OpenList!`);
-                  anyUpdated = true;
                 } else {
+                  anyFailed = true;
                   console.warn(
                     `[OpenList] ⚠️ Could not auto-update 115 storage: ${updateRes.data?.message}`
                   );
                 }
+              } else {
+                anyFailed = true;
               }
             }
           }
@@ -353,19 +355,22 @@ export class OpenListClient {
               const updateRes = await this.http.post('/api/admin/storage/update', item);
               if (updateRes.data?.code === 200) {
                 console.log(`[OpenList] ✅ Successfully turned off "Disable media link" for PikPak storage in OpenList!`);
-                anyUpdated = true;
               } else {
+                anyFailed = true;
                 console.warn(
                   `[OpenList] ⚠️ Could not auto-update PikPak storage: ${updateRes.data?.message}`
                 );
               }
+            } else {
+              anyFailed = true;
             }
           }
         }
-        if (anyUpdated) {
+        if (!anyFailed) {
           OpenListClient.proxyChecked = true;
           return true;
         }
+        return false;
       }
     } catch {
       // Non-admin token or admin endpoint not accessible

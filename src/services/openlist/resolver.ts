@@ -1,6 +1,12 @@
 import { OpenListClient } from './client.js';
 import { AppConfig } from '../../config.js';
-import { MatchTarget, matchPlayableCandidate, FileItem, parseSeasonFromText } from '../matcher/file-matcher.js';
+import {
+  MatchTarget,
+  matchPlayableCandidate,
+  FileItem,
+  parseSeasonFromText,
+  isExtrasDirectory
+} from '../matcher/file-matcher.js';
 
 export function normalizeDriveName(drive: string): string {
   const lower = drive.toLowerCase();
@@ -48,17 +54,18 @@ function buildCacheKey(infoHash: string, target: MatchTarget): string {
   return `${h}:${f}:${s}:${e}`;
 }
 
-async function collectCandidatesRecursive(
+async function scanCandidatesRecursive(
   client: OpenListClient,
   dirPath: string,
   refresh: boolean,
+  skipExtras = true,
   depth = 0,
   maxDepth = 3
-): Promise<PlayableCandidateItem[]> {
-  if (depth > maxDepth) return [];
+): Promise<{ hasEntries: boolean; candidates: PlayableCandidateItem[] }> {
+  if (depth > maxDepth) return { hasEntries: false, candidates: [] };
   const listResult = await client.list(dirPath, refresh).catch(() => ({ content: [] }));
   const rawItems = listResult.content || [];
-  if (rawItems.length === 0) return [];
+  if (rawItems.length === 0) return { hasEntries: false, candidates: [] };
 
   const items = [...rawItems].sort((a, b) =>
     a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' })
@@ -69,6 +76,9 @@ async function collectCandidatesRecursive(
 
   for (const item of items) {
     if (item.is_dir) {
+      if (skipExtras && isExtrasDirectory(item.name)) {
+        continue;
+      }
       subDirs.push(item);
     } else {
       const cleanDir = dirPath.replace(/\/+$/, '');
@@ -82,15 +92,15 @@ async function collectCandidatesRecursive(
   if (subDirs.length > 0 && depth < maxDepth) {
     const subPromises = subDirs.map((sd) => {
       const subPath = `${dirPath.replace(/\/+$/, '')}/${sd.name}`;
-      return collectCandidatesRecursive(client, subPath, refresh, depth + 1, maxDepth);
+      return scanCandidatesRecursive(client, subPath, refresh, skipExtras, depth + 1, maxDepth);
     });
     const nested = await Promise.all(subPromises);
-    for (const nestedList of nested) {
-      candidates.push(...nestedList);
+    for (const nestedResult of nested) {
+      candidates.push(...nestedResult.candidates);
     }
   }
 
-  return candidates;
+  return { hasEntries: true, candidates };
 }
 
 export class PlaybackResolver {
@@ -188,16 +198,35 @@ export class PlaybackResolver {
     }
   }
 
+  private async scanPlayableInPath(
+    dirPath: string,
+    target: MatchTarget,
+    refresh = false
+  ): Promise<{ hasEntries: boolean; matched: { fullPath: string; file: FileItem } | null }> {
+    const skipExtras = !(target.type === 'series' && target.season === 0);
+    const { hasEntries, candidates } = await scanCandidatesRecursive(
+      this.client,
+      dirPath,
+      refresh,
+      skipExtras,
+      0,
+      3
+    );
+    if (candidates.length === 0) {
+      return { hasEntries, matched: null };
+    }
+
+    const matched = matchPlayableCandidate(candidates, target);
+    return { hasEntries, matched: matched || null };
+  }
+
   private async findPlayableInPath(
     dirPath: string,
     target: MatchTarget,
     refresh = false
   ): Promise<{ fullPath: string; file: FileItem } | null> {
-    const allCandidates = await collectCandidatesRecursive(this.client, dirPath, refresh, 0, 3);
-    if (allCandidates.length === 0) return null;
-
-    const matched = matchPlayableCandidate(allCandidates, target);
-    return matched || null;
+    const { matched } = await this.scanPlayableInPath(dirPath, target, refresh);
+    return matched;
   }
 
   private async findPlayableByTitleInDir(
@@ -243,20 +272,54 @@ export class PlaybackResolver {
 
     const normHash = infoHash.toLowerCase().trim();
 
+    let existingHashDrive: string | null = null;
+    const RECENT_TASK_TTL_MS = 15 * 60 * 1000; // 15 minutes deduplication window
+    const lastSubmitted = recentOfflineTasks.get(normHash);
+    const nowTs = Date.now();
+    const isRecentTask = Boolean(lastSubmitted && nowTs - lastSubmitted < RECENT_TASK_TTL_MS);
+    if (lastSubmitted && !isRecentTask) {
+      recentOfflineTasks.delete(normHash);
+    }
+
     // 1. Fast Cache Check: Check /<Drive>/StremList/<hash> for each mounted drive
     for (const drive of candidateDrives) {
       const drivePath = this.getDrivePath(drive, infoHash);
+      const parentDir = `/${drive}/StremList`;
       // Quick check using local OpenList index first
-      let cached = await this.findPlayableInPath(drivePath, target, false);
-      // Only force live refresh on drivePath if the hash task was recently submitted
-      if (!cached && recentOfflineTasks.has(normHash)) {
-        await this.client.list(`/${drive}/StremList`, true).catch(() => {});
-        cached = await this.findPlayableInPath(drivePath, target, true);
+      const cachedScan = await this.scanPlayableInPath(drivePath, target, false);
+      let matched = cachedScan.matched;
+      let hashDirExists = cachedScan.hasEntries;
+
+      if (!matched && !hashDirExists && !isRecentTask) {
+        const parentListing = await this.client.list(parentDir, false).catch(() => ({ content: [] }));
+        hashDirExists = (parentListing.content || []).some(
+          (item) => item.is_dir && item.name.toLowerCase().trim() === normHash
+        );
       }
 
-      if (cached) {
-        console.log(`[Resolver] ⚡ Cache HIT in drive "${drive}"! Found: ${cached.file.name}`);
-        const rawUrl = await this.client.getRawUrl(cached.fullPath);
+      // Force live refresh if the hash directory already exists in OpenList (e.g. partial/stale cache)
+      // or if an offline download task was recently submitted
+      if (!matched && (hashDirExists || isRecentTask)) {
+        console.log(
+          `[Resolver] 🔄 Target file not found in cached listing for "${drive}". Forcing live refresh on ${drivePath}...`
+        );
+        if (!hashDirExists) {
+          await this.client.list(parentDir, true).catch(() => {});
+        }
+        const liveScan = await this.scanPlayableInPath(drivePath, target, true);
+        matched = liveScan.matched;
+        if (liveScan.hasEntries) {
+          hashDirExists = true;
+        }
+      }
+
+      if (hashDirExists && !existingHashDrive) {
+        existingHashDrive = drive;
+      }
+
+      if (matched) {
+        console.log(`[Resolver] ⚡ Cache HIT in drive "${drive}"! Found: ${matched.file.name}`);
+        const rawUrl = await this.client.getRawUrl(matched.fullPath);
         if (rawUrl) {
           console.log(`[Resolver] 🚀 Direct URL retrieved: ${rawUrl}`);
           return rawUrl;
@@ -265,7 +328,7 @@ export class PlaybackResolver {
     }
 
     // 2. Smart Title Cache Check in /<Drive>/StremList/ (cached index only, skip slow root scan if missing)
-    if (target.title) {
+    if (target.title && !existingHashDrive) {
       for (const drive of candidateDrives) {
         const parentDir = `/${drive}/StremList`;
         const titleCached = await this.findPlayableByTitleInDir(parentDir, target, false);
@@ -280,47 +343,54 @@ export class PlaybackResolver {
       }
     }
 
-    // 3. Cache Miss: Add Offline Task to DEFAULT_DRIVE (config.defaultDrive)
-    const targetDrive = primaryDrive;
+    // 3. Cache Miss vs Existing Incomplete Folder:
+    // If the hash folder already exists on a drive, never submit a duplicate offline task.
+    const isExistingFolderRetry = Boolean(existingHashDrive);
+    const targetDrive = existingHashDrive || primaryDrive;
     const targetPath = this.getDrivePath(targetDrive, infoHash);
     const parentPrimary = `/${targetDrive}/StremList`;
 
-    console.log(`[Resolver] ⏳ Cache MISS across all drives. Starting offline download on DEFAULT_DRIVE "${targetDrive}"...`);
-    // Ensure parent /StremList directory exists
-    await this.client.mkdir(parentPrimary).catch(() => {});
-
-    const lastSubmitted = recentOfflineTasks.get(normHash);
-    const nowTs = Date.now();
-    const RECENT_TASK_TTL_MS = 15 * 60 * 1000; // 15 minutes deduplication window
-
-    if (lastSubmitted && nowTs - lastSubmitted < RECENT_TASK_TTL_MS) {
-      const elapsedAgo = Math.round((nowTs - lastSubmitted) / 1000);
+    if (isExistingFolderRetry) {
       console.log(
-        `[Resolver] ⏳ Offline task for ${infoHash} was already submitted ${elapsedAgo}s ago. Skipping duplicate submission to cloud drive and proceeding to poll...`
+        `[Resolver] 🔄 Hash folder already exists on "${targetDrive}" (${targetPath}), skipping duplicate offline download and polling for missing target file...`
       );
     } else {
-      let magnetUrl = `magnet:?xt=urn:btih:${infoHash}`;
-      if (target.title) {
-        const cleanTitle = target.title.replace(/[\r\n\t]/g, ' ').trim();
-        if (cleanTitle) {
-          magnetUrl += `&dn=${encodeURIComponent(cleanTitle)}`;
-        }
-      }
+      console.log(`[Resolver] ⏳ Cache MISS across all drives. Starting offline download on DEFAULT_DRIVE "${targetDrive}"...`);
+      // Ensure parent /StremList directory exists
+      await this.client.mkdir(parentPrimary).catch(() => {});
 
-      recentOfflineTasks.set(normHash, nowTs);
-      const taskAdded = await this.client.addOfflineDownload(targetPath, [magnetUrl], targetDrive);
-      if (!taskAdded) {
-        console.warn(`[Resolver] ⚠️ Warning: addOfflineDownload API reported failure. Will still poll in case it queued.`);
-        recentOfflineTasks.delete(normHash);
+      if (isRecentTask && lastSubmitted) {
+        const elapsedAgo = Math.round((nowTs - lastSubmitted) / 1000);
+        console.log(
+          `[Resolver] ⏳ Offline task for ${infoHash} was already submitted ${elapsedAgo}s ago. Skipping duplicate submission to cloud drive and proceeding to poll...`
+        );
+      } else {
+        let magnetUrl = `magnet:?xt=urn:btih:${infoHash}`;
+        if (target.title) {
+          const cleanTitle = target.title.replace(/[\r\n\t]/g, ' ').trim();
+          if (cleanTitle) {
+            magnetUrl += `&dn=${encodeURIComponent(cleanTitle)}`;
+          }
+        }
+
+        recentOfflineTasks.set(normHash, nowTs);
+        const taskAdded = await this.client.addOfflineDownload(targetPath, [magnetUrl], targetDrive);
+        if (!taskAdded) {
+          console.warn(`[Resolver] ⚠️ Warning: addOfflineDownload API reported failure. Will still poll in case it queued.`);
+          recentOfflineTasks.delete(normHash);
+        }
       }
     }
 
     // 5. Synchronous Polling Loop with Abort Detection & Timeout
-    const timeoutMs = (this.config.pollTimeout || 40) * 1000;
+    const fullTimeoutMs = (this.config.pollTimeout || 40) * 1000;
+    const timeoutMs = isExistingFolderRetry && !isRecentTask ? Math.min(fullTimeoutMs, 10000) : fullTimeoutMs;
+    const timeoutErrorCode =
+      isExistingFolderRetry && !isRecentTask ? 'EPISODE_NOT_FOUND' : 'OFFLINE_DOWNLOAD_TIMEOUT';
     const intervalMs = this.config.pollInterval || 1500;
     const startTime = Date.now();
     let pollAttempts = 0;
-    let hashDirSeenInParent = false;
+    let hashDirSeenInParent = isExistingFolderRetry;
 
     return new Promise<string>((resolve, reject) => {
       let isAborted = false;
@@ -340,8 +410,14 @@ export class PlaybackResolver {
         const elapsedSec = ((Date.now() - startTime) / 1000).toFixed(1);
 
         if (Date.now() - startTime >= timeoutMs) {
-          console.error(`[Resolver] ⏱️ Offline download polling timed out after ${elapsedSec}s for ${infoHash}`);
-          reject(new Error('OFFLINE_DOWNLOAD_TIMEOUT'));
+          if (timeoutErrorCode === 'EPISODE_NOT_FOUND') {
+            console.error(
+              `[Resolver] ❌ Target episode/file not found in existing folder ${targetPath} after ${elapsedSec}s`
+            );
+          } else {
+            console.error(`[Resolver] ⏱️ Offline download polling timed out after ${elapsedSec}s for ${infoHash}`);
+          }
+          reject(new Error(timeoutErrorCode));
           return;
         }
 
@@ -358,13 +434,13 @@ export class PlaybackResolver {
           }
 
           // Now force-refresh the target hash directory (and its nested folders)
-          let readyFile = await this.findPlayableInPath(targetPath, target, true);
+          let readyFile = (await this.scanPlayableInPath(targetPath, target, true)).matched;
 
           // If targetPath is still empty on every 3rd attempt, re-refresh parentPrimary in case
           // the cloud drive recreated the folder or dropped the file directly in parentPrimary
           if (!readyFile && pollAttempts % 3 === 0) {
             hashDirSeenInParent = false;
-            if (target.title) {
+            if (target.title && !isExistingFolderRetry) {
               readyFile = await this.findPlayableByTitleInDir(parentPrimary, target, true);
             }
           }

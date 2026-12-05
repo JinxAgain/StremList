@@ -447,4 +447,282 @@ describe('OpenList Client & Playback Resolver', () => {
     expect(resolvedUrl).toContain('The.Fast.and.the.Furious.2001.2160p.UHD.BluRay.x265.10bit.mkv');
     expect(resolvedUrl).not.toContain('更多无水印高清电影请访问');
   });
+
+  it('waits past partial PikPak listings (S01..S08 + Featurettes) and skips Featurettes directory until S04E12 appears', async () => {
+    const client = new OpenListClient('http://127.0.0.1:5244', 'mock-token');
+    vi.spyOn(client, 'getMountedDrives').mockResolvedValue(['PikPak']);
+    vi.spyOn(client, 'addOfflineDownload').mockResolvedValue(true);
+    vi.spyOn(client, 'getRawUrl').mockImplementation(async (p: string) => `https://pikpak.me/download${p}`);
+
+    const hash = '0164aa7264de848818d66cbbd2d8bc4c6915a472';
+    const seasonFolder = 'Community (2009) Season 4 S04 + Extras (1080p BluRay x265 HEVC 10bit AAC 5.1 RCVR)';
+    const hashPath = `/PikPak/StremList/${hash}`;
+    const seasonPath = `${hashPath}/${seasonFolder}`;
+
+    const listedPaths: Array<{ path: string; refresh: boolean }> = [];
+    let seasonPollCount = 0;
+
+    vi.spyOn(client, 'list').mockImplementation(async (path: string, refresh = false) => {
+      listedPaths.push({ path, refresh });
+      if (!refresh) return { content: [] };
+
+      if (path === '/PikPak/StremList') {
+        return { content: [{ name: hash, size: 0, is_dir: true }] };
+      }
+      if (path === hashPath) {
+        return { content: [{ name: seasonFolder, size: 0, is_dir: true }] };
+      }
+      if (path === seasonPath) {
+        seasonPollCount++;
+        const epCount = seasonPollCount === 1 ? 8 : 13;
+        return {
+          content: [
+            { name: 'Featurettes', size: 0, is_dir: true },
+            ...Array.from({ length: epCount }, (_, i) => {
+              const ep = String(i + 1).padStart(2, '0');
+              const epName =
+                ep === '12'
+                  ? 'Community (2009) - S04E12 - Heroic Origins (1080p BluRay x265 RCVR).mkv'
+                  : `Community (2009) - S04E${ep} - Ep${ep} (1080p BluRay x265 RCVR).mkv`;
+              return { name: epName, size: 660 * 1024 * 1024, is_dir: false };
+            })
+          ]
+        };
+      }
+      return { content: [] };
+    });
+
+    const resolver = new PlaybackResolver(client, {
+      ...mockConfig,
+      defaultDrive: 'PikPak',
+      pollTimeout: 3,
+      pollInterval: 40
+    });
+
+    const url = await resolver.resolvePlayUrl(hash, {
+      type: 'series',
+      season: 4,
+      episode: 12,
+      fileIdx: 11,
+      filename: 'Community (2009) - S04E12 - Heroic Origins (1080p BluRay x265 RCVR).mkv'
+    });
+
+    expect(url).toContain('Community (2009) - S04E12 - Heroic Origins (1080p BluRay x265 RCVR).mkv');
+    expect(listedPaths.some((p) => p.path.includes('Featurettes'))).toBe(false);
+    expect(seasonPollCount).toBeGreaterThanOrEqual(2);
+  });
+
+  it('auto-refreshes stale partial folder on subsequent playback after restart without calling addOfflineDownload', async () => {
+    const client = new OpenListClient('http://127.0.0.1:5244', 'mock-token');
+    vi.spyOn(client, 'getMountedDrives').mockResolvedValue(['PikPak']);
+    const addOfflineSpy = vi.spyOn(client, 'addOfflineDownload');
+    vi.spyOn(client, 'getRawUrl').mockImplementation(async (p: string) => `https://pikpak.me/download${p}`);
+
+    const hash = '0164aa7264de848818d66cbbd2d8bc4c6915a472';
+    const seasonFolder = 'Community (2009) Season 4 S04 + Extras (1080p BluRay x265 HEVC 10bit AAC 5.1 RCVR)';
+    const hashPath = `/PikPak/StremList/${hash}`;
+    const seasonPath = `${hashPath}/${seasonFolder}`;
+
+    vi.spyOn(client, 'list').mockImplementation(async (path: string, refresh = false) => {
+      if (path === hashPath) {
+        return { content: [{ name: seasonFolder, size: 0, is_dir: true }] };
+      }
+      if (path === seasonPath) {
+        const epCount = refresh ? 13 : 8;
+        return {
+          content: [
+            { name: 'Featurettes', size: 0, is_dir: true },
+            ...Array.from({ length: epCount }, (_, i) => {
+              const ep = String(i + 1).padStart(2, '0');
+              const epName =
+                ep === '12'
+                  ? 'Community (2009) - S04E12 - Heroic Origins (1080p BluRay x265 RCVR).mkv'
+                  : `Community (2009) - S04E${ep} - Ep${ep} (1080p BluRay x265 RCVR).mkv`;
+              return { name: epName, size: 660 * 1024 * 1024, is_dir: false };
+            })
+          ]
+        };
+      }
+      return { content: [] };
+    });
+
+    const resolver = new PlaybackResolver(client, {
+      ...mockConfig,
+      defaultDrive: 'PikPak'
+    });
+
+    const url = await resolver.resolvePlayUrl(hash, {
+      type: 'series',
+      season: 4,
+      episode: 12,
+      fileIdx: 11,
+      filename: 'Community (2009) - S04E12 - Heroic Origins (1080p BluRay x265 RCVR).mkv'
+    });
+
+    expect(url).toContain('S04E12 - Heroic Origins');
+    expect(addOfflineSpy).not.toHaveBeenCalled();
+  });
+
+  it('auto-refreshes when drivePath cache is empty but hash folder exists in /StremList parent cache', async () => {
+    const client = new OpenListClient('http://127.0.0.1:5244', 'mock-token');
+    vi.spyOn(client, 'getMountedDrives').mockResolvedValue(['PikPak']);
+    const addOfflineSpy = vi.spyOn(client, 'addOfflineDownload');
+    vi.spyOn(client, 'getRawUrl').mockImplementation(async (p: string) => `https://pikpak.me/download${p}`);
+
+    const hash = 'abc123abc123abc123abc123abc123abc123abc1';
+    const hashPath = `/PikPak/StremList/${hash}`;
+
+    vi.spyOn(client, 'list').mockImplementation(async (path: string, refresh = false) => {
+      if (path === '/PikPak/StremList') {
+        return { content: [{ name: hash, size: 0, is_dir: true }] };
+      }
+      if (path === hashPath && refresh) {
+        return {
+          content: [{ name: 'Show.S04E12.1080p.mkv', size: 800 * 1024 * 1024, is_dir: false }]
+        };
+      }
+      return { content: [] };
+    });
+
+    const resolver = new PlaybackResolver(client, {
+      ...mockConfig,
+      defaultDrive: 'PikPak'
+    });
+
+    const url = await resolver.resolvePlayUrl(hash, {
+      type: 'series',
+      season: 4,
+      episode: 12
+    });
+
+    expect(url).toContain('Show.S04E12.1080p.mkv');
+    expect(addOfflineSpy).not.toHaveBeenCalled();
+  });
+
+  it('short-polls without duplicate offline download and throws EPISODE_NOT_FOUND when existing folder still lacks target episode', async () => {
+    const client = new OpenListClient('http://127.0.0.1:5244', 'mock-token');
+    vi.spyOn(client, 'getMountedDrives').mockResolvedValue(['PikPak']);
+    const addOfflineSpy = vi.spyOn(client, 'addOfflineDownload');
+
+    const hash = 'missingephash123';
+    vi.spyOn(client, 'list').mockImplementation(async (path: string) => {
+      if (path === `/PikPak/StremList/${hash}`) {
+        return {
+          content: [
+            { name: 'Show.S04E01.1080p.mkv', size: 700 * 1024 * 1024, is_dir: false },
+            { name: 'Show.S04E02.1080p.mkv', size: 700 * 1024 * 1024, is_dir: false }
+          ]
+        };
+      }
+      return { content: [] };
+    });
+
+    const resolver = new PlaybackResolver(client, {
+      ...mockConfig,
+      defaultDrive: 'PikPak',
+      pollTimeout: 0.25,
+      pollInterval: 50
+    });
+
+    await expect(
+      resolver.resolvePlayUrl(hash, {
+        type: 'series',
+        season: 4,
+        episode: 12
+      })
+    ).rejects.toThrow('EPISODE_NOT_FOUND');
+    expect(addOfflineSpy).not.toHaveBeenCalled();
+  });
+
+  it('recovers during short-poll when missing episode appears on second refresh without calling addOfflineDownload', async () => {
+    const client = new OpenListClient('http://127.0.0.1:5244', 'mock-token');
+    vi.spyOn(client, 'getMountedDrives').mockResolvedValue(['PikPak']);
+    const addOfflineSpy = vi.spyOn(client, 'addOfflineDownload');
+    vi.spyOn(client, 'getRawUrl').mockImplementation(async (p: string) => `https://pikpak.me/download${p}`);
+
+    const hash = 'shortpollrecoverhash123';
+    let refreshCount = 0;
+
+    vi.spyOn(client, 'list').mockImplementation(async (path: string, refresh = false) => {
+      if (path === `/PikPak/StremList/${hash}`) {
+        if (refresh) refreshCount++;
+        const items = [{ name: 'Show.S04E01.1080p.mkv', size: 700 * 1024 * 1024, is_dir: false }];
+        if (refreshCount >= 2) {
+          items.push({ name: 'Show.S04E12.1080p.mkv', size: 700 * 1024 * 1024, is_dir: false });
+        }
+        return { content: items };
+      }
+      return { content: [] };
+    });
+
+    const resolver = new PlaybackResolver(client, {
+      ...mockConfig,
+      defaultDrive: 'PikPak',
+      pollTimeout: 2,
+      pollInterval: 40
+    });
+
+    const url = await resolver.resolvePlayUrl(hash, {
+      type: 'series',
+      season: 4,
+      episode: 12
+    });
+
+    expect(url).toContain('Show.S04E12.1080p.mkv');
+    expect(addOfflineSpy).not.toHaveBeenCalled();
+    expect(refreshCount).toBeGreaterThanOrEqual(2);
+  });
+
+  it('caches proxyChecked in ensure115WebProxy even when 115 storage already has web_proxy enabled', async () => {
+    (OpenListClient as any).proxyChecked = false;
+    try {
+      const client = new OpenListClient('http://127.0.0.1:5244', 'mock-token');
+      const getSpy = vi.spyOn((client as any).http, 'get').mockResolvedValue({
+        data: {
+          code: 200,
+          data: {
+            content: [
+              { id: 1, driver: '115 Cloud', mount_path: '/115', web_proxy: true, webdav_policy: 'native_proxy' }
+            ]
+          }
+        }
+      });
+
+      await client.ensure115WebProxy();
+      await client.ensure115WebProxy();
+
+      expect(getSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      (OpenListClient as any).proxyChecked = false;
+    }
+  });
+
+  it('does not latch proxyChecked when 115 storage update fails', async () => {
+    (OpenListClient as any).proxyChecked = false;
+    try {
+      const client = new OpenListClient('http://127.0.0.1:5244', 'mock-token');
+      vi.spyOn((client as any).http, 'get').mockImplementation(async (url: string) => {
+        if (url === '/api/admin/storage/list') {
+          return {
+            data: {
+              code: 200,
+              data: {
+                content: [{ id: 1, driver: '115 Cloud', mount_path: '/115', web_proxy: false, webdav_policy: '302_redirect' }]
+              }
+            }
+          };
+        }
+        return { data: { code: 200, data: { id: 1, web_proxy: false, webdav_policy: '302_redirect' } } };
+      });
+      vi.spyOn((client as any).http, 'post').mockResolvedValue({
+        data: { code: 500, message: 'update failed' }
+      });
+
+      const ok = await client.ensure115WebProxy();
+      expect(ok).toBe(false);
+      expect((OpenListClient as any).proxyChecked).toBe(false);
+    } finally {
+      (OpenListClient as any).proxyChecked = false;
+    }
+  });
 });

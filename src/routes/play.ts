@@ -107,6 +107,11 @@ export async function handlePlay(req: Request, res: Response) {
     if (res.headersSent || res.writableEnded) {
       return;
     }
+    if (error.message === 'EPISODE_NOT_FOUND') {
+      return res.status(404).send(
+        'Requested episode or file was not found in the cloud folder after refreshing. Please try another stream source.'
+      );
+    }
     if (error.message === 'OFFLINE_DOWNLOAD_TIMEOUT') {
       return res.status(504).send(
         'Offline download timed out. The task has been queued in your cloud drive. Please retry in a few moments.'
