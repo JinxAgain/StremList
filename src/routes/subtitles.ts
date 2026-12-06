@@ -479,7 +479,7 @@ export async function handleDownloadSubtitle(req: Request, res: Response) {
     ) {
       subBytes = archiveBytes;
     } else {
-      const extracted = SubtitleExtractor.extractBestSubtitle(
+      const extracted = await SubtitleExtractor.extractBestSubtitle(
         archiveBytes,
         rawFilename,
         targetEp,
@@ -489,6 +489,9 @@ export async function handleDownloadSubtitle(req: Request, res: Response) {
         Boolean(candidate.tags.bilingual)
       );
       if (!extracted) {
+        console.warn(
+          `[Download] 502 Failed to extract subtitle from archive: provider=${provider} id=${subId} ep=${episodeNum} file='${rawFilename}' bytes=${archiveBytes.length} magic=${archiveBytes.slice(0, 8).toString('hex')}`
+        );
         cacheManager.markDownloadFailed(failKey, 1800);
         return res.status(502).send('Failed to extract subtitle from archive');
       }
@@ -502,12 +505,18 @@ export async function handleDownloadSubtitle(req: Request, res: Response) {
       const orig = SubtitleCleaner.normalizeToUtf8Original(subBytes, subName);
       outputBuffer = orig.buffer;
       if (!SubtitleCleaner.isValidSubtitleContent(outputBuffer.toString('utf-8'))) {
+        console.warn(
+          `[Download] 502 Invalid original subtitle format after normalization: provider=${provider} id=${subId} file='${subName}' bytes=${outputBuffer.length}`
+        );
         cacheManager.markDownloadFailed(failKey, 1800);
         return res.status(502).send('Subtitle normalization resulted in invalid original subtitle format');
       }
     } else {
       outputBuffer = SubtitleCleaner.normalizeToUtf8Srt(subBytes, subName);
       if (!SubtitleCleaner.isValidSubtitleContent(outputBuffer.toString('utf-8'))) {
+        console.warn(
+          `[Download] 502 Invalid SRT format after normalization: provider=${provider} id=${subId} file='${subName}' bytes=${outputBuffer.length}`
+        );
         cacheManager.markDownloadFailed(failKey, 1800);
         return res.status(502).send('Subtitle normalization resulted in invalid SRT format');
       }

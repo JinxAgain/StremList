@@ -1,16 +1,17 @@
 import { describe, it, expect } from 'vitest';
 import AdmZip from 'adm-zip';
+import iconv from 'iconv-lite';
 import { SubtitleExtractor } from '../../src/services/subtitles/core/extractor.js';
 
 describe('SubtitleExtractor', () => {
-  it('extracts target episode from zip and prefers bilingual subtitle', () => {
+  it('extracts target episode from zip and prefers bilingual subtitle', async () => {
     const zip = new AdmZip();
     zip.addFile('Show.S01E01.chs.srt', Buffer.from('1\n00:00:01,000 --> 00:00:02,000\nEp1\n'));
     zip.addFile('Show.S01E04.chs.srt', Buffer.from('1\n00:00:01,000 --> 00:00:02,000\nEp4 CHS\n'));
     zip.addFile('Show.S01E04.chs&eng.srt', Buffer.from('1\n00:00:01,000 --> 00:00:02,000\nEp4 Bilingual\n'));
     const zipBuffer = zip.toBuffer();
 
-    const result = SubtitleExtractor.extractBestSubtitle(zipBuffer, 'Show.S01.zip', 4, true, false);
+    const result = await SubtitleExtractor.extractBestSubtitle(zipBuffer, 'Show.S01.zip', 4, true, false);
     expect(result).not.toBeNull();
     expect(result?.filename).toBe('Show.S01E04.chs&eng.srt');
   });
@@ -22,22 +23,22 @@ describe('SubtitleExtractor', () => {
     expect(best).toBeNull();
   });
 
-  it('detects and recovers raw ASS text even if misnamed as .zip', () => {
+  it('detects and recovers raw ASS text even if misnamed as .zip', async () => {
     const rawAss = Buffer.from('[Script Info]\nTitle: Test Sub\nDialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,Hello');
     expect(SubtitleExtractor.isRawSubtitleBuffer(rawAss)).toBe(true);
     expect(SubtitleExtractor.sniffSubtitleExtension(rawAss)).toBe('.ass');
 
-    const result = SubtitleExtractor.extractBestSubtitle(rawAss, 'subhd_Cmr0uS.zip');
+    const result = await SubtitleExtractor.extractBestSubtitle(rawAss, 'subhd_Cmr0uS.zip');
     expect(result).not.toBeNull();
     expect(result?.filename).toBe('subhd_Cmr0uS.ass');
   });
 
-  it('detects and recovers raw SRT text even if misnamed as .zip', () => {
+  it('detects and recovers raw SRT text even if misnamed as .zip', async () => {
     const rawSrt = Buffer.from('1\n00:00:01,000 --> 00:00:03,000\nHello World\n');
     expect(SubtitleExtractor.isRawSubtitleBuffer(rawSrt)).toBe(true);
     expect(SubtitleExtractor.sniffSubtitleExtension(rawSrt)).toBe('.srt');
 
-    const result = SubtitleExtractor.extractBestSubtitle(rawSrt, 'subtitle_archive.zip');
+    const result = await SubtitleExtractor.extractBestSubtitle(rawSrt, 'subtitle_archive.zip');
     expect(result).not.toBeNull();
     expect(result?.filename).toBe('subtitle_archive.srt');
   });
@@ -62,7 +63,7 @@ describe('SubtitleExtractor', () => {
     expect(bestEngOnly).not.toBeNull();
   });
 
-  it('verifies dialogue content to pick untagged bilingual .ass in Small.Prophets pack when siteBilingual is true', () => {
+  it('verifies dialogue content to pick untagged bilingual .ass in Small.Prophets pack when siteBilingual is true', async () => {
     const zip = new AdmZip();
 
     const engSrt = [
@@ -148,7 +149,7 @@ describe('SubtitleExtractor', () => {
 
     const zipBuf = zip.toBuffer();
 
-    const extracted = SubtitleExtractor.extractBestSubtitle(
+    const extracted = await SubtitleExtractor.extractBestSubtitle(
       zipBuf,
       '[zmk.pw]Small.Prophets.S01.1080p.WEBRip.x265-KONTRAST@horan.v2.zip',
       1,
@@ -162,7 +163,7 @@ describe('SubtitleExtractor', () => {
     expect(extracted?.filename).toBe('Small.Prophets.S01E01.1080p.WEBRip.x265-KONTRAST.ass');
   });
 
-  it('rejects untagged English-only file via content inspection even when siteBilingual is true', () => {
+  it('rejects untagged English-only file via content inspection even when siteBilingual is true', async () => {
     const zip = new AdmZip();
     const engOnlySrt = [
       '1',
@@ -195,7 +196,7 @@ describe('SubtitleExtractor', () => {
     zip.addFile('Movie.2026.1080p.srt', Buffer.from(engOnlySrt, 'utf-8'));
     zip.addFile('Movie.2026.1080p.chs.srt', Buffer.from(chsOnlySrt, 'utf-8'));
 
-    const res = SubtitleExtractor.extractBestSubtitle(zip.toBuffer(), 'Movie.2026.zip', undefined, true, false, false, true);
+    const res = await SubtitleExtractor.extractBestSubtitle(zip.toBuffer(), 'Movie.2026.zip', undefined, true, false, false, true);
     expect(res).not.toBeNull();
     expect(res?.filename).toBe('Movie.2026.1080p.chs.srt');
   });
@@ -251,5 +252,71 @@ describe('SubtitleExtractor', () => {
     expect(inspection.isBilingualContent).toBe(true);
     expect(inspection.hasChineseContent).toBe(true);
     expect(inspection.isEnglishOnlyContent).toBe(false);
+  });
+
+  it('extracts GBK-encoded Chinese ZIP with same-length folders (简体/ and 繁体/) without native 7z and respects folder language', async () => {
+    const gbkDecoder = {
+      decode: (buf: Buffer) => iconv.decode(buf, 'gb18030'),
+      encode: (str: string) => iconv.encode(str, 'gb18030')
+    };
+    const zip = new AdmZip(undefined, { decoder: gbkDecoder });
+    zip.addFile('繁体/', Buffer.alloc(0));
+    zip.addFile('繁体/Show.S01E01.srt', Buffer.from('1\n00:00:01,000 --> 00:00:02,000\n繁體字幕內容\n', 'utf-8'));
+    zip.addFile('简体/', Buffer.alloc(0));
+    zip.addFile('简体/Show.S01E01.srt', Buffer.from('1\n00:00:01,000 --> 00:00:02,000\n简体字幕内容\n', 'utf-8'));
+    const gbkZipBuf = zip.toBuffer();
+
+    const prev = process.env.STREM_DISABLE_NATIVE_7Z;
+    process.env.STREM_DISABLE_NATIVE_7Z = '1';
+    try {
+      const chsRes = await SubtitleExtractor.extractBestSubtitle(gbkZipBuf, 'Show.S01.zip', 1, true, false, false, false);
+      expect(chsRes).not.toBeNull();
+      expect(chsRes?.filename).toBe('Show.S01E01.srt');
+      expect(chsRes?.buffer.toString('utf-8')).toContain('简体字幕内容');
+
+      const chtRes = await SubtitleExtractor.extractBestSubtitle(gbkZipBuf, 'Show.S01.zip', 1, false, true, false, false);
+      expect(chtRes).not.toBeNull();
+      expect(chtRes?.filename).toBe('Show.S01E01.srt');
+      expect(chtRes?.buffer.toString('utf-8')).toContain('繁體字幕內容');
+    } finally {
+      if (prev === undefined) delete process.env.STREM_DISABLE_NATIVE_7Z;
+      else process.env.STREM_DISABLE_NATIVE_7Z = prev;
+    }
+  });
+
+  it('extracts RAR5 archive (even when misnamed .zip) via node-unrar-js without native 7z', async () => {
+    const rar5Buf = Buffer.from(
+      'UmFyIRoHAQDFGjMyAwEAAOtrPGwgAgIrBCsAM3I0lQAAE1Nob3cuUzAxRTAxLmNocy5zcnQxCjAwOjAwOjAxLDAwMCAtLT4gMDA6MDA6MDIsMDAwCuS9oOWlvVJBUjUKGbI6NQMFAAA=',
+      'base64'
+    );
+    const prev = process.env.STREM_DISABLE_NATIVE_7Z;
+    process.env.STREM_DISABLE_NATIVE_7Z = '1';
+    try {
+      const res = await SubtitleExtractor.extractBestSubtitle(rar5Buf, 'Show.S01E01.zip', 1, true, false, false, false);
+      expect(res).not.toBeNull();
+      expect(res?.filename).toBe('Show.S01E01.chs.srt');
+      expect(res?.buffer.toString('utf-8')).toContain('你好RAR5');
+    } finally {
+      if (prev === undefined) delete process.env.STREM_DISABLE_NATIVE_7Z;
+      else process.env.STREM_DISABLE_NATIVE_7Z = prev;
+    }
+  });
+
+  it('extracts .7z archive via 7z-wasm when native 7z is unavailable', async () => {
+    const sevenZipBuf = Buffer.from(
+      'N3q8ryccAATI2Q0sLgAAAAAAAAByAAAAAAAAAAKLdzbgACwAJl0AGIKCXAxmLN3AjXSfYB8suiGnGQuFuRrPg2a2KBjXxcTx1W4KgAAAAQQGAAEJLgAHCwEAASEhAQAMLQAICgE9PuVrAAAFARkMAAAAAAAAAAAAAAAAESkAUwBoAG8AdwAuAFMAMAAxAEUAMAAxAC4AYwBoAHMALgBzAHIAdAAAABkCAAAUCgEAr4FnZYqF3QEVBgEAIAAAAAAA',
+      'base64'
+    );
+    const prev = process.env.STREM_DISABLE_NATIVE_7Z;
+    process.env.STREM_DISABLE_NATIVE_7Z = '1';
+    try {
+      const res = await SubtitleExtractor.extractBestSubtitle(sevenZipBuf, 'Show.S01E01.7z', 1, true, false, false, false);
+      expect(res).not.toBeNull();
+      expect(res?.filename).toBe('Show.S01E01.chs.srt');
+      expect(res?.buffer.toString('utf-8')).toContain('你好世界');
+    } finally {
+      if (prev === undefined) delete process.env.STREM_DISABLE_NATIVE_7Z;
+      else process.env.STREM_DISABLE_NATIVE_7Z = prev;
+    }
   });
 });

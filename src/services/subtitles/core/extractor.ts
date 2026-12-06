@@ -5,6 +5,8 @@ import zlib from 'zlib';
 import { spawnSync } from 'child_process';
 import AdmZip from 'adm-zip';
 import iconv from 'iconv-lite';
+import { createExtractorFromData } from 'node-unrar-js';
+import SevenZip, { type SevenZipModuleFactory } from '7z-wasm';
 import { SubtitleCleaner } from './cleaner.js';
 
 export interface SubtitleContentInspection {
@@ -25,20 +27,71 @@ export const BILINGUAL_REGEX = new RegExp(
   'i'
 );
 
-function fixArchiveFilename(rawName: string): string {
-  try {
-    const rawBuffer = iconv.encode(rawName, 'cp437');
-    const decoded = iconv.decode(rawBuffer, 'gb18030');
-    if (!decoded.includes('\ufffd')) {
-      return decoded;
+const zipEntryDecoder = {
+  decode(buf: Buffer): string {
+    const utf8 = buf.toString('utf-8');
+    if (!utf8.includes('\ufffd')) {
+      return utf8;
     }
-  } catch {
-    // Keep rawName on error
+    try {
+      const gb = iconv.decode(buf, 'gb18030');
+      if (!gb.includes('\ufffd')) {
+        return gb;
+      }
+    } catch {
+      // Fall through
+    }
+    try {
+      const big5 = iconv.decode(buf, 'big5');
+      if (!big5.includes('\ufffd')) {
+        return big5;
+      }
+    } catch {
+      // Fall through
+    }
+    return buf.toString('latin1');
+  },
+  encode(str: string): Buffer {
+    return Buffer.from(str, 'utf-8');
   }
-  return rawName;
+};
+
+function normalizeArchiveEntryPath(rawPath: string): string {
+  return rawPath.replace(/\\/g, '/').replace(/^\/+/, '');
+}
+
+function isIgnoredArchivePath(relPath: string): boolean {
+  if (!relPath) return true;
+  const parts = relPath.split('/');
+  if (parts.some((p) => p === '__MACOSX')) return true;
+  const base = parts[parts.length - 1];
+  return !base || base.startsWith('._');
+}
+
+function isZipMagic(buf: Buffer): boolean {
+  return buf.length >= 2 && buf[0] === 0x50 && buf[1] === 0x4b;
+}
+
+function isRarMagic(buf: Buffer): boolean {
+  return buf.length >= 4 && buf[0] === 0x52 && buf[1] === 0x61 && buf[2] === 0x72 && buf[3] === 0x21;
+}
+
+function is7zMagic(buf: Buffer): boolean {
+  return (
+    buf.length >= 6 &&
+    buf[0] === 0x37 &&
+    buf[1] === 0x7a &&
+    buf[2] === 0xbc &&
+    buf[3] === 0xaf &&
+    buf[4] === 0x27 &&
+    buf[5] === 0x1c
+  );
 }
 
 function get7zBinary(): string | null {
+  if (process.env.STREM_DISABLE_NATIVE_7Z === '1') {
+    return null;
+  }
   const candidates = [
     '7zz',
     '7z',
@@ -66,7 +119,7 @@ function get7zBinary(): string | null {
 }
 
 export class SubtitleExtractor {
-  public static extractBestSubtitle(
+  public static async extractBestSubtitle(
     contentBytes: Buffer,
     originalFilename: string,
     episode?: number,
@@ -74,7 +127,7 @@ export class SubtitleExtractor {
     preferTraditional = false,
     preferAss = false,
     siteBilingual = false
-  ): { buffer: Buffer; filename: string } | null {
+  ): Promise<{ buffer: Buffer; filename: string } | null> {
     if (!contentBytes || contentBytes.length === 0) {
       return null;
     }
@@ -99,7 +152,7 @@ export class SubtitleExtractor {
       try {
         const decompressed = zlib.gunzipSync(contentBytes);
         const cleanName = originalFilename.replace(/\.gz$/i, '');
-        return this.extractBestSubtitle(
+        return await this.extractBestSubtitle(
           decompressed,
           cleanName,
           episode,
@@ -113,17 +166,20 @@ export class SubtitleExtractor {
       }
     }
 
-    // Case 2: Standalone subtitle file
-    if (SUBTITLE_EXTENSIONS.some((ext) => lowerName.endsWith(ext))) {
+    const hasKnownArchiveMagic =
+      isZipMagic(contentBytes) || isRarMagic(contentBytes) || is7zMagic(contentBytes);
+
+    // Case 2: Standalone subtitle file (only when not actually an archive)
+    if (!hasKnownArchiveMagic && SUBTITLE_EXTENSIONS.some((ext) => lowerName.endsWith(ext))) {
       return { buffer: contentBytes, filename: originalFilename };
     }
 
-    // Case 3: ZIP Archive
+    // Case 3: ZIP Archive (magic-byte-first to avoid spurious errors on misnamed RAR/7z)
     if (
-      (contentBytes.length >= 2 && contentBytes[0] === 0x50 && contentBytes[1] === 0x4b) ||
-      lowerName.endsWith('.zip')
+      isZipMagic(contentBytes) ||
+      (lowerName.endsWith('.zip') && !isRarMagic(contentBytes) && !is7zMagic(contentBytes))
     ) {
-      const zipRes = this.extractFromZip(
+      const zipRes = await this.extractFromZip(
         contentBytes,
         episode,
         preferBilingual,
@@ -134,8 +190,21 @@ export class SubtitleExtractor {
       if (zipRes) return zipRes;
     }
 
-    // Case 4: Generic Archive (.rar, .7z, .tar, etc.)
-    return this.extractGenericArchive(
+    // Case 4: RAR Archive (RAR4 & RAR5 via pure WASM node-unrar-js)
+    if (isRarMagic(contentBytes) || lowerName.endsWith('.rar')) {
+      const rarRes = await this.extractFromRar(
+        contentBytes,
+        episode,
+        preferBilingual,
+        preferTraditional,
+        preferAss,
+        siteBilingual
+      );
+      if (rarRes) return rarRes;
+    }
+
+    // Case 5: Generic Archive (.7z, .tar, .bz2, .xz, or fallback)
+    return await this.extractGenericArchive(
       contentBytes,
       originalFilename,
       episode,
@@ -361,16 +430,16 @@ export class SubtitleExtractor {
     return '.srt';
   }
 
-  private static extractFromZip(
+  private static async extractFromZip(
     contentBytes: Buffer,
     episode?: number,
     preferBilingual = true,
     preferTraditional = false,
     preferAss = false,
     siteBilingual = false
-  ): { buffer: Buffer; filename: string } | null {
+  ): Promise<{ buffer: Buffer; filename: string } | null> {
     try {
-      const zip = new AdmZip(contentBytes);
+      const zip = new AdmZip(contentBytes, { decoder: zipEntryDecoder });
       const entries = zip.getEntries();
       const filesMap: Record<string, Buffer> = {};
       const nestedMap: Record<string, Buffer> = {};
@@ -378,22 +447,20 @@ export class SubtitleExtractor {
       for (const entry of entries) {
         if (entry.isDirectory) continue;
 
-        let name = entry.entryName;
-        // Fix misdecoded CP437 filenames if needed
-        name = fixArchiveFilename(name);
+        const relPath = normalizeArchiveEntryPath(entry.entryName);
+        if (isIgnoredArchivePath(relPath)) continue;
 
-        const baseName = path.basename(name);
-        const lowerBase = baseName.toLowerCase();
+        const lowerBase = path.posix.basename(relPath).toLowerCase();
 
         if (SUBTITLE_EXTENSIONS.some((ext) => lowerBase.endsWith(ext))) {
-          filesMap[baseName] = entry.getData();
+          filesMap[relPath] = entry.getData();
         } else if (ARCHIVE_EXTENSIONS.some((ext) => lowerBase.endsWith(ext))) {
-          nestedMap[baseName] = entry.getData();
+          nestedMap[relPath] = entry.getData();
         }
       }
 
       if (Object.keys(filesMap).length > 0) {
-        const bestName = this.pickBestFile(
+        const bestKey = this.pickBestFile(
           Object.keys(filesMap),
           episode,
           preferBilingual,
@@ -402,8 +469,8 @@ export class SubtitleExtractor {
           siteBilingual,
           filesMap
         );
-        if (bestName && filesMap[bestName]) {
-          return { buffer: filesMap[bestName], filename: bestName };
+        if (bestKey && filesMap[bestKey]) {
+          return { buffer: filesMap[bestKey], filename: path.posix.basename(bestKey) };
         }
       }
 
@@ -418,9 +485,9 @@ export class SubtitleExtractor {
           siteBilingual
         );
         if (bestArchive && nestedMap[bestArchive]) {
-          return this.extractBestSubtitle(
+          return await this.extractBestSubtitle(
             nestedMap[bestArchive],
-            bestArchive,
+            path.posix.basename(bestArchive),
             episode,
             preferBilingual,
             preferTraditional,
@@ -435,7 +502,124 @@ export class SubtitleExtractor {
     return null;
   }
 
-  private static extractGenericArchive(
+  private static async extractFromRar(
+    contentBytes: Buffer,
+    episode?: number,
+    preferBilingual = true,
+    preferTraditional = false,
+    preferAss = false,
+    siteBilingual = false
+  ): Promise<{ buffer: Buffer; filename: string } | null> {
+    try {
+      // Slice exact ArrayBuffer range to avoid Node Buffer pool offset mismatch
+      const arrayBuffer = contentBytes.buffer.slice(
+        contentBytes.byteOffset,
+        contentBytes.byteOffset + contentBytes.byteLength
+      ) as ArrayBuffer;
+
+      const extractor = await createExtractorFromData({ data: arrayBuffer });
+      const extracted = extractor.extract();
+      const filesMap: Record<string, Buffer> = {};
+      const nestedMap: Record<string, Buffer> = {};
+
+      for (const file of extracted.files) {
+        if (file.fileHeader.flags.directory || !file.extraction) continue;
+
+        const relPath = normalizeArchiveEntryPath(file.fileHeader.name);
+        if (isIgnoredArchivePath(relPath)) continue;
+
+        const lowerBase = path.posix.basename(relPath).toLowerCase();
+
+        if (SUBTITLE_EXTENSIONS.some((ext) => lowerBase.endsWith(ext))) {
+          filesMap[relPath] = Buffer.from(file.extraction);
+        } else if (ARCHIVE_EXTENSIONS.some((ext) => lowerBase.endsWith(ext))) {
+          nestedMap[relPath] = Buffer.from(file.extraction);
+        }
+      }
+
+      if (Object.keys(filesMap).length > 0) {
+        const bestKey = this.pickBestFile(
+          Object.keys(filesMap),
+          episode,
+          preferBilingual,
+          preferTraditional,
+          preferAss,
+          siteBilingual,
+          filesMap
+        );
+        if (bestKey && filesMap[bestKey]) {
+          return { buffer: filesMap[bestKey], filename: path.posix.basename(bestKey) };
+        }
+      }
+
+      if (Object.keys(nestedMap).length > 0) {
+        const bestArchive = this.pickBestFile(
+          Object.keys(nestedMap),
+          episode,
+          preferBilingual,
+          preferTraditional,
+          preferAss,
+          siteBilingual
+        );
+        if (bestArchive && nestedMap[bestArchive]) {
+          return await this.extractBestSubtitle(
+            nestedMap[bestArchive],
+            path.posix.basename(bestArchive),
+            episode,
+            preferBilingual,
+            preferTraditional,
+            preferAss,
+            siteBilingual
+          );
+        }
+      }
+    } catch (err) {
+      console.warn(`[Extractor] RAR unpack error:`, err);
+    }
+    return null;
+  }
+
+  private static hasExtractedFiles(dir: string): boolean {
+    try {
+      const entries = fs.readdirSync(dir);
+      return entries.length > 0;
+    } catch {
+      return false;
+    }
+  }
+
+  private static async extractWith7zWasm(tempDir: string, safeArchiveName: string): Promise<boolean> {
+    const stderrLines: string[] = [];
+    const mountPoint = '/work';
+    try {
+      const createSevenZip =
+        ((SevenZip as unknown as { default?: SevenZipModuleFactory }).default ??
+          (SevenZip as unknown as SevenZipModuleFactory));
+      const sevenZip = await createSevenZip({
+        print: () => {},
+        printErr: (line: string) => {
+          if (line) stderrLines.push(line);
+        }
+      });
+      sevenZip.FS.mkdir(mountPoint);
+      sevenZip.FS.mount(sevenZip.NODEFS, { root: tempDir }, mountPoint);
+      try {
+        sevenZip.callMain(['x', '-y', '-p', '-bd', `-o${mountPoint}/out`, `${mountPoint}/${safeArchiveName}`]);
+      } finally {
+        try {
+          sevenZip.FS.unmount(mountPoint);
+        } catch {
+          // Ignore unmount errors
+        }
+      }
+      return this.hasExtractedFiles(path.join(tempDir, 'out'));
+    } catch (err) {
+      console.warn(`[Extractor] 7z-wasm extraction failed:`, err, stderrLines.slice(-3).join(' | '));
+      return this.hasExtractedFiles(path.join(tempDir, 'out'));
+    }
+  }
+
+  private static async extractGenericArchive(
     contentBytes: Buffer,
     originalFilename: string,
     episode?: number,
@@ -443,9 +627,12 @@ export class SubtitleExtractor {
     preferTraditional = false,
     preferAss = false,
     siteBilingual = false
-  ): { buffer: Buffer; filename: string } | null {
+  ): Promise<{ buffer: Buffer; filename: string } | null> {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'strem_zhsub_'));
-    const archivePath = path.join(tempDir, originalFilename || 'archive.bin');
+    const rawExt = path.extname(originalFilename || '').toLowerCase();
+    const safeExt = ARCHIVE_EXTENSIONS.includes(rawExt) ? rawExt : '.bin';
+    const safeArchiveName = `archive${safeExt}`;
+    const archivePath = path.join(tempDir, safeArchiveName);
     const extractDest = path.join(tempDir, 'out');
 
     try {
@@ -456,85 +643,110 @@ export class SubtitleExtractor {
       const exe7z = get7zBinary();
 
       if (exe7z) {
-        const res = spawnSync(exe7z, ['x', '-y', `-o${extractDest}`, archivePath], {
+        const res = spawnSync(exe7z, ['x', '-y', '-p', `-o${extractDest}`, archivePath], {
           timeout: 30000,
           stdio: 'ignore'
         });
-        if (res.status === 0) {
+        if (res.status === 0 && this.hasExtractedFiles(extractDest)) {
           unpacked = true;
         }
       }
 
-      if (unpacked) {
-        const foundFiles: Record<string, string> = {};
-        const nestedArchives: Record<string, string> = {};
+      if (!unpacked) {
+        unpacked = await this.extractWith7zWasm(tempDir, safeArchiveName);
+      }
 
-        const walk = (dir: string) => {
-          const files = fs.readdirSync(dir);
-          for (const f of files) {
-            const fullPath = path.join(dir, f);
-            const stat = fs.statSync(fullPath);
-            if (stat.isDirectory()) {
-              if (!f.includes('__MACOSX')) walk(fullPath);
-            } else {
-              if (f.startsWith('._')) continue;
-              const lower = f.toLowerCase();
-              if (SUBTITLE_EXTENSIONS.some((ext) => lower.endsWith(ext))) {
-                foundFiles[f] = fullPath;
-              } else if (ARCHIVE_EXTENSIONS.some((ext) => lower.endsWith(ext))) {
-                nestedArchives[f] = fullPath;
-              }
-            }
+      if (!unpacked) {
+        try {
+          const tarRes = spawnSync('tar', ['-xf', archivePath, '-C', extractDest], {
+            timeout: 30000,
+            stdio: 'ignore'
+          });
+          if (tarRes.status === 0 && this.hasExtractedFiles(extractDest)) {
+            unpacked = true;
           }
-        };
+        } catch {
+          // tar not available
+        }
+      }
 
-        walk(extractDest);
+      if (!unpacked) {
+        const magicHex = contentBytes.slice(0, 8).toString('hex');
+        console.warn(
+          `[Extractor] Failed to unpack archive '${originalFilename}' (${contentBytes.length} bytes, magic=${magicHex}, native7z=${Boolean(exe7z)})`
+        );
+        return null;
+      }
 
-        if (Object.keys(foundFiles).length > 0) {
-          const filesBufferMap: Record<string, Buffer> = {};
-          for (const [fName, fullPath] of Object.entries(foundFiles)) {
-            try {
-              filesBufferMap[fName] = fs.readFileSync(fullPath);
-            } catch {
-              // Ignore single file read failure
+      const foundFiles: Record<string, string> = {};
+      const nestedArchives: Record<string, string> = {};
+
+      const walk = (dir: string) => {
+        const files = fs.readdirSync(dir);
+        for (const f of files) {
+          const fullPath = path.join(dir, f);
+          const stat = fs.statSync(fullPath);
+          if (stat.isDirectory()) {
+            if (!f.includes('__MACOSX')) walk(fullPath);
+          } else {
+            if (f.startsWith('._')) continue;
+            const relPath = normalizeArchiveEntryPath(path.relative(extractDest, fullPath));
+            const lower = f.toLowerCase();
+            if (SUBTITLE_EXTENSIONS.some((ext) => lower.endsWith(ext))) {
+              foundFiles[relPath] = fullPath;
+            } else if (ARCHIVE_EXTENSIONS.some((ext) => lower.endsWith(ext))) {
+              nestedArchives[relPath] = fullPath;
             }
-          }
-          const bestName = this.pickBestFile(
-            Object.keys(foundFiles),
-            episode,
-            preferBilingual,
-            preferTraditional,
-            preferAss,
-            siteBilingual,
-            filesBufferMap
-          );
-          if (bestName && (filesBufferMap[bestName] || foundFiles[bestName])) {
-            const buf = filesBufferMap[bestName] || fs.readFileSync(foundFiles[bestName]);
-            return { buffer: buf, filename: bestName };
           }
         }
+      };
 
-        if (Object.keys(nestedArchives).length > 0) {
-          const bestArchive = this.pickBestFile(
-            Object.keys(nestedArchives),
+      walk(extractDest);
+
+      if (Object.keys(foundFiles).length > 0) {
+        const filesBufferMap: Record<string, Buffer> = {};
+        for (const [relPath, fullPath] of Object.entries(foundFiles)) {
+          try {
+            filesBufferMap[relPath] = fs.readFileSync(fullPath);
+          } catch {
+            // Ignore single file read failure
+          }
+        }
+        const bestKey = this.pickBestFile(
+          Object.keys(foundFiles),
+          episode,
+          preferBilingual,
+          preferTraditional,
+          preferAss,
+          siteBilingual,
+          filesBufferMap
+        );
+        if (bestKey && (filesBufferMap[bestKey] || foundFiles[bestKey])) {
+          const buf = filesBufferMap[bestKey] || fs.readFileSync(foundFiles[bestKey]);
+          return { buffer: buf, filename: path.posix.basename(bestKey) };
+        }
+      }
+
+      if (Object.keys(nestedArchives).length > 0) {
+        const bestArchive = this.pickBestFile(
+          Object.keys(nestedArchives),
+          episode,
+          preferBilingual,
+          preferTraditional,
+          preferAss,
+          siteBilingual
+        );
+        if (bestArchive && nestedArchives[bestArchive]) {
+          const buf = fs.readFileSync(nestedArchives[bestArchive]);
+          return await this.extractBestSubtitle(
+            buf,
+            path.posix.basename(bestArchive),
             episode,
             preferBilingual,
             preferTraditional,
             preferAss,
             siteBilingual
           );
-          if (bestArchive && nestedArchives[bestArchive]) {
-            const buf = fs.readFileSync(nestedArchives[bestArchive]);
-            return this.extractBestSubtitle(
-              buf,
-              bestArchive,
-              episode,
-              preferBilingual,
-              preferTraditional,
-              preferAss,
-              siteBilingual
-            );
-          }
         }
       }
     } catch (err) {
@@ -584,8 +796,9 @@ export class SubtitleExtractor {
 
     for (const filename of filenames) {
       const lower = filename.toLowerCase();
+      const baseLower = path.posix.basename(lower.replace(/\\/g, '/'));
 
-      // 1. Episode score
+      // 1. Episode score (prefer basename to avoid folder-name interference, fallback to full path)
       let epScore = 0;
       if (episode !== undefined) {
         const epPatterns = [
@@ -595,11 +808,20 @@ export class SubtitleExtractor {
           new RegExp(`\\[0*${episode}\\]`, 'i'),
           new RegExp(`(?:^|[._ -])0*${episode}(?:[._ -]|\\.(srt|ass|ssa|vtt))`, 'i')
         ];
-        const matchedTargetEp = epPatterns.some((pat) => pat.test(lower));
+        const baseMatchedTargetEp = epPatterns.some((pat) => pat.test(baseLower));
+        const baseAllEps = [
+          ...Array.from(baseLower.matchAll(/(?:^|[^a-zA-Z0-9]|s\d{1,2})[eE][pP]?(\d{1,3})(?!\d)/gi)).map((m) => parseInt(m[1], 10)),
+          ...Array.from(baseLower.matchAll(/第\s*(\d{1,3})\s*[集话話]/g)).map((m) => parseInt(m[1], 10))
+        ];
 
-        const allEpsMatches = Array.from(lower.matchAll(/(?:^|[^a-zA-Z0-9]|s\d{1,2})[eE][pP]?(\d{1,3})(?!\d)/gi)).map((m) => parseInt(m[1], 10));
-        const cnEpsMatches = Array.from(lower.matchAll(/第\s*(\d{1,3})\s*[集话話]/g)).map((m) => parseInt(m[1], 10));
-        const allEps = [...allEpsMatches, ...cnEpsMatches];
+        const matchedTargetEp = baseMatchedTargetEp || (baseAllEps.length === 0 && epPatterns.some((pat) => pat.test(lower)));
+        const allEps =
+          baseAllEps.length > 0
+            ? baseAllEps
+            : [
+                ...Array.from(lower.matchAll(/(?:^|[^a-zA-Z0-9]|s\d{1,2})[eE][pP]?(\d{1,3})(?!\d)/gi)).map((m) => parseInt(m[1], 10)),
+                ...Array.from(lower.matchAll(/第\s*(\d{1,3})\s*[集话話]/g)).map((m) => parseInt(m[1], 10))
+              ];
 
         let hasDifferentEp = false;
         if (allEps.length > 0 && !allEps.includes(episode)) {
