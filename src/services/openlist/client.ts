@@ -26,7 +26,24 @@ export class OpenListClient {
   private http: AxiosInstance;
   private static proxyChecked = false;
   private static mountedDrivesCache: { drives: string[]; expiresAt: number } | null = null;
-  private static cachedHashesCache: { hashes: Set<string>; expiresAt: number } | null = null;
+  private static lastKnownDrives: string[] | null = null;
+  private static mountedDrivesInFlight: Promise<string[]> | null = null;
+
+  private static cachedHashDrivesCache: {
+    map: Map<string, Set<string>>;
+    expiresAt: number;
+  } | null = null;
+  private static lastKnownHashDrives: Map<string, Set<string>> | null = null;
+  private static cachedHashDrivesInFlight: Promise<Map<string, Set<string>>> | null = null;
+  private static hashDriveSubscribers = new Set<(drive: string, hashes: Set<string>) => void>();
+
+  private static cachedContentCache = new Map<string, { hasContent: boolean; expiresAt: number }>();
+  private static cachedContentInFlight = new Map<string, Promise<boolean>>();
+
+  private static readonly MOUNTED_DRIVES_TTL_MS = 5 * 60_000;
+  private static readonly HASH_DRIVES_TTL_MS = 3 * 60_000;
+  private static readonly CONTENT_POSITIVE_TTL_MS = 3 * 60_000;
+  private static readonly CONTENT_NEGATIVE_TTL_MS = 30_000;
 
   constructor(private baseUrl: string, private token: string) {
     const cleanBase = baseUrl.replace(/\/+$/, '');
@@ -40,99 +57,277 @@ export class OpenListClient {
     });
   }
 
+  private static cloneHashDrives(source: Map<string, Set<string>>): Map<string, Set<string>> {
+    const copy = new Map<string, Set<string>>();
+    for (const [hash, drives] of source) {
+      copy.set(hash, new Set(drives));
+    }
+    return copy;
+  }
+
+  peekStaleCachedHashDrives(): Map<string, Set<string>> | null {
+    const cache = OpenListClient.cachedHashDrivesCache;
+    if (cache) return OpenListClient.cloneHashDrives(cache.map);
+    if (OpenListClient.lastKnownHashDrives) {
+      return OpenListClient.cloneHashDrives(OpenListClient.lastKnownHashDrives);
+    }
+    return null;
+  }
+
+  peekCachedContent(infoHash: string): boolean | undefined {
+    const lower = infoHash.toLowerCase().trim();
+    const entry = OpenListClient.cachedContentCache.get(lower);
+    return entry?.hasContent;
+  }
+
   async getMountedDrives(forceRefresh = false): Promise<string[]> {
     const now = Date.now();
     if (!forceRefresh && OpenListClient.mountedDrivesCache && OpenListClient.mountedDrivesCache.expiresAt > now) {
       return OpenListClient.mountedDrivesCache.drives;
     }
 
-    const drives: string[] = [];
-
-    // 1. Try /api/admin/storage/list
-    try {
-      const res = await this.http.get('/api/admin/storage/list', { timeout: 4000 });
-      if (res.data?.code === 200 && Array.isArray(res.data.data?.content)) {
-        for (const storage of res.data.data.content) {
-          if (!storage.disabled && storage.mount_path) {
-            const clean = storage.mount_path.replace(/^\/+|\/+$/g, '');
-            if (clean && !drives.includes(clean)) {
-              drives.push(clean);
-            }
-          }
-        }
-      }
-    } catch {
-      // Non-admin token or admin endpoint inaccessible
+    if (!forceRefresh && OpenListClient.mountedDrivesInFlight) {
+      return OpenListClient.mountedDrivesInFlight;
     }
 
-    // 2. Fallback to list('/') to get top-level mount folders
-    if (drives.length === 0) {
+    const fetchPromise = (async () => {
+      const drives: string[] = [];
+
+      // 1. Try /api/admin/storage/list
       try {
-        const rootListing = await this.list('/', forceRefresh);
-        for (const item of rootListing.content || []) {
-          if (item.is_dir && item.name) {
-            const clean = item.name.replace(/^\/+|\/+$/g, '');
-            if (clean && !drives.includes(clean)) {
-              drives.push(clean);
-            }
-          }
-        }
-      } catch {}
-    }
-
-    // 3. Fallback to DEFAULT_DRIVE from environment
-    if (drives.length === 0) {
-      const envDrive = normalizeToolName(process.env.DEFAULT_DRIVE || '115');
-      drives.push(envDrive);
-    }
-
-    OpenListClient.mountedDrivesCache = { drives, expiresAt: now + 30000 };
-    return drives;
-  }
-
-  async getAllCachedHashes(forceRefresh = false): Promise<Set<string>> {
-    const now = Date.now();
-    if (!forceRefresh && OpenListClient.cachedHashesCache && OpenListClient.cachedHashesCache.expiresAt > now) {
-      return OpenListClient.cachedHashesCache.hashes;
-    }
-
-    const hashes = new Set<string>();
-    const drives = await this.getMountedDrives(forceRefresh);
-
-    await Promise.allSettled(
-      drives.map(async (drive) => {
-        try {
-          const stremListDir = `/${drive}/StremList`;
-          const listing = await this.list(stremListDir, forceRefresh);
-          for (const item of listing.content || []) {
-            if (item.is_dir && item.name) {
-              const lower = item.name.toLowerCase().trim();
-              if (/^[a-f0-9]{40}$/.test(lower)) {
-                hashes.add(lower);
+        const res = await this.http.get('/api/admin/storage/list', { timeout: 4000 });
+        if (res.data?.code === 200 && Array.isArray(res.data.data?.content)) {
+          for (const storage of res.data.data.content) {
+            if (!storage.disabled && storage.mount_path) {
+              const clean = storage.mount_path.replace(/^\/+|\/+$/g, '');
+              if (clean && !drives.includes(clean)) {
+                drives.push(clean);
               }
             }
           }
-        } catch {
-          // Ignore per-drive listing failures
         }
-      })
-    );
+      } catch {
+        // Non-admin token or admin endpoint inaccessible
+      }
 
-    OpenListClient.cachedHashesCache = { hashes, expiresAt: now + 20000 };
-    return hashes;
+      // 2. Fallback to list('/') to get top-level mount folders
+      if (drives.length === 0) {
+        try {
+          const rootListing = await this.list('/', forceRefresh);
+          for (const item of rootListing.content || []) {
+            if (item.is_dir && item.name) {
+              const clean = item.name.replace(/^\/+|\/+$/g, '');
+              if (clean && !drives.includes(clean)) {
+                drives.push(clean);
+              }
+            }
+          }
+        } catch {}
+      }
+
+      // 3. Fallback to last known drives before falling back to DEFAULT_DRIVE
+      if (drives.length === 0 && OpenListClient.lastKnownDrives && OpenListClient.lastKnownDrives.length > 0) {
+        return OpenListClient.lastKnownDrives;
+      }
+
+      // 4. Fallback to DEFAULT_DRIVE from environment
+      if (drives.length === 0) {
+        const envDrive = normalizeToolName(process.env.DEFAULT_DRIVE || '115');
+        drives.push(envDrive);
+      }
+
+      OpenListClient.lastKnownDrives = drives;
+      OpenListClient.mountedDrivesCache = { drives, expiresAt: Date.now() + OpenListClient.MOUNTED_DRIVES_TTL_MS };
+      return drives;
+    })();
+
+    OpenListClient.mountedDrivesInFlight = fetchPromise;
+    try {
+      return await fetchPromise;
+    } finally {
+      if (OpenListClient.mountedDrivesInFlight === fetchPromise) {
+        OpenListClient.mountedDrivesInFlight = null;
+      }
+    }
   }
 
-  async hasCachedContent(infoHash: string): Promise<boolean> {
-    const drives = await this.getMountedDrives();
-    for (const drive of drives) {
-      try {
-        const res = await this.list(`/${drive}/StremList/${infoHash}`, false);
-        if (res.content && res.content.length > 0) {
-          return true;
+  async getCachedHashDrives(
+    forceRefresh = false,
+    onDriveSettled?: (drive: string, hashes: Set<string>) => void
+  ): Promise<Map<string, Set<string>>> {
+    const now = Date.now();
+    if (!forceRefresh && OpenListClient.cachedHashDrivesCache && OpenListClient.cachedHashDrivesCache.expiresAt > now) {
+      const snapshot = OpenListClient.cloneHashDrives(OpenListClient.cachedHashDrivesCache.map);
+      if (onDriveSettled) {
+        const byDrive = new Map<string, Set<string>>();
+        for (const [hash, drives] of snapshot) {
+          for (const d of drives) {
+            let set = byDrive.get(d);
+            if (!set) {
+              set = new Set<string>();
+              byDrive.set(d, set);
+            }
+            set.add(hash);
+          }
         }
-      } catch {}
+        for (const [drive, hashes] of byDrive) {
+          onDriveSettled(drive, hashes);
+        }
+      }
+      return snapshot;
     }
-    return false;
+
+    if (onDriveSettled) {
+      OpenListClient.hashDriveSubscribers.add(onDriveSettled);
+    }
+
+    if (!forceRefresh && OpenListClient.cachedHashDrivesInFlight) {
+      try {
+        const map = await OpenListClient.cachedHashDrivesInFlight;
+        return OpenListClient.cloneHashDrives(map);
+      } finally {
+        if (onDriveSettled) OpenListClient.hashDriveSubscribers.delete(onDriveSettled);
+      }
+    }
+
+    const scanPromise = (async () => {
+      const hashDrives = new Map<string, Set<string>>();
+      const drives = await this.getMountedDrives(forceRefresh);
+      let succeededDrives = 0;
+
+      await Promise.allSettled(
+        drives.map(async (drive) => {
+          try {
+            const stremListDir = `/${drive}/StremList`;
+            const listing = await this.list(stremListDir, forceRefresh);
+            succeededDrives += 1;
+            const driveHashes = new Set<string>();
+            for (const item of listing.content || []) {
+              if (item.is_dir && item.name) {
+                const lower = item.name.toLowerCase().trim();
+                if (/^[a-f0-9]{40}$/.test(lower)) {
+                  driveHashes.add(lower);
+                  let set = hashDrives.get(lower);
+                  if (!set) {
+                    set = new Set<string>();
+                    hashDrives.set(lower, set);
+                  }
+                  set.add(drive);
+                }
+              }
+            }
+            if (driveHashes.size > 0) {
+              for (const cb of OpenListClient.hashDriveSubscribers) {
+                try {
+                  cb(drive, driveHashes);
+                } catch {}
+              }
+            }
+          } catch {
+            // Ignore per-drive listing failures so healthy drives are preserved
+          }
+        })
+      );
+
+      if (succeededDrives > 0) {
+        const saved = OpenListClient.cloneHashDrives(hashDrives);
+        OpenListClient.lastKnownHashDrives = saved;
+        OpenListClient.cachedHashDrivesCache = {
+          map: saved,
+          expiresAt: Date.now() + OpenListClient.HASH_DRIVES_TTL_MS
+        };
+        return hashDrives;
+      }
+
+      if (OpenListClient.lastKnownHashDrives) {
+        return OpenListClient.cloneHashDrives(OpenListClient.lastKnownHashDrives);
+      }
+      return hashDrives;
+    })();
+
+    OpenListClient.cachedHashDrivesInFlight = scanPromise;
+    try {
+      const map = await scanPromise;
+      return OpenListClient.cloneHashDrives(map);
+    } finally {
+      if (onDriveSettled) OpenListClient.hashDriveSubscribers.delete(onDriveSettled);
+      if (OpenListClient.cachedHashDrivesInFlight === scanPromise) {
+        OpenListClient.cachedHashDrivesInFlight = null;
+      }
+    }
+  }
+
+  async getAllCachedHashes(forceRefresh = false): Promise<Set<string>> {
+    const map = await this.getCachedHashDrives(forceRefresh);
+    return new Set(map.keys());
+  }
+
+  async hasCachedContent(infoHash: string, candidateDrives?: Iterable<string>): Promise<boolean> {
+    const lower = infoHash.toLowerCase().trim();
+    if (!lower) return false;
+
+    const now = Date.now();
+    const cached = OpenListClient.cachedContentCache.get(lower);
+    if (cached && cached.expiresAt > now) {
+      return cached.hasContent;
+    }
+
+    const inFlight = OpenListClient.cachedContentInFlight.get(lower);
+    if (inFlight) {
+      return inFlight;
+    }
+
+    const checkPromise = (async () => {
+      const explicit = candidateDrives ? Array.from(new Set(candidateDrives)).filter(Boolean) : [];
+      const drives = explicit.length > 0 ? explicit : await this.getMountedDrives();
+      if (drives.length === 0) return false;
+
+      let anySucceeded = false;
+      const found = await new Promise<boolean>((resolve) => {
+        let remaining = drives.length;
+        let settled = false;
+
+        for (const drive of drives) {
+          this.list(`/${drive}/StremList/${lower}`, false)
+            .then((res) => {
+              anySucceeded = true;
+              if (!settled && res.content && res.content.length > 0) {
+                settled = true;
+                resolve(true);
+              }
+            })
+            .catch(() => {
+              // Ignore per-drive error
+            })
+            .finally(() => {
+              remaining -= 1;
+              if (!settled && remaining === 0) {
+                settled = true;
+                resolve(false);
+              }
+            });
+        }
+      });
+
+      if (found || anySucceeded) {
+        OpenListClient.cachedContentCache.set(lower, {
+          hasContent: found,
+          expiresAt:
+            Date.now() +
+            (found ? OpenListClient.CONTENT_POSITIVE_TTL_MS : OpenListClient.CONTENT_NEGATIVE_TTL_MS)
+        });
+      }
+      return found;
+    })();
+
+    OpenListClient.cachedContentInFlight.set(lower, checkPromise);
+    try {
+      return await checkPromise;
+    } finally {
+      if (OpenListClient.cachedContentInFlight.get(lower) === checkPromise) {
+        OpenListClient.cachedContentInFlight.delete(lower);
+      }
+    }
   }
 
   async refreshToken(): Promise<string | null> {
@@ -256,16 +451,31 @@ export class OpenListClient {
 
   evictCachedHash(infoHash: string): void {
     const lower = infoHash.toLowerCase().trim();
-    if (OpenListClient.cachedHashesCache) {
-      OpenListClient.cachedHashesCache.hashes.delete(lower);
-    }
+    OpenListClient.cachedHashDrivesCache?.map.delete(lower);
+    OpenListClient.lastKnownHashDrives?.delete(lower);
+    OpenListClient.cachedContentCache.delete(lower);
   }
 
-  markHashCached(infoHash: string): void {
+  markHashCached(infoHash: string, drive?: string): void {
     const lower = infoHash.toLowerCase().trim();
-    if (OpenListClient.cachedHashesCache) {
-      OpenListClient.cachedHashesCache.hashes.add(lower);
+    const record = (map: Map<string, Set<string>>) => {
+      let set = map.get(lower);
+      if (!set) {
+        set = new Set<string>();
+        map.set(lower, set);
+      }
+      if (drive) set.add(drive);
+    };
+    if (OpenListClient.cachedHashDrivesCache) {
+      record(OpenListClient.cachedHashDrivesCache.map);
     }
+    if (OpenListClient.lastKnownHashDrives) {
+      record(OpenListClient.lastKnownHashDrives);
+    }
+    OpenListClient.cachedContentCache.set(lower, {
+      hasContent: true,
+      expiresAt: Date.now() + OpenListClient.CONTENT_POSITIVE_TTL_MS
+    });
   }
 
   async addOfflineDownload(path: string, urls: string[], tool?: string): Promise<boolean> {
@@ -383,7 +593,14 @@ export class OpenListClient {
   static clearRawUrlCache(): void {
     OpenListClient.rawUrlCache.clear();
     OpenListClient.mountedDrivesCache = null;
-    OpenListClient.cachedHashesCache = null;
+    OpenListClient.lastKnownDrives = null;
+    OpenListClient.mountedDrivesInFlight = null;
+    OpenListClient.cachedHashDrivesCache = null;
+    OpenListClient.lastKnownHashDrives = null;
+    OpenListClient.cachedHashDrivesInFlight = null;
+    OpenListClient.hashDriveSubscribers.clear();
+    OpenListClient.cachedContentCache.clear();
+    OpenListClient.cachedContentInFlight.clear();
     OpenListClient.proxyChecked = false;
   }
 

@@ -725,4 +725,67 @@ describe('OpenList Client & Playback Resolver', () => {
       (OpenListClient as any).proxyChecked = false;
     }
   });
+
+  it('invokes onDriveSettled immediately for fast drives without waiting for slow drives', async () => {
+    vi.useFakeTimers();
+    try {
+      OpenListClient.clearRawUrlCache();
+      const client = new OpenListClient('http://127.0.0.1:5244', 'mock-token');
+      const pikpakHash = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+      const drive115Hash = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+
+      vi.spyOn(client, 'getMountedDrives').mockResolvedValue(['115', 'PikPak']);
+      vi.spyOn(client, 'list').mockImplementation(async (dirPath: string) => {
+        if (dirPath === '/PikPak/StremList') {
+          return { content: [{ name: pikpakHash, size: 0, is_dir: true }] };
+        }
+        if (dirPath === '/115/StremList') {
+          await new Promise((resolve) => setTimeout(resolve, 5000));
+          return { content: [{ name: drive115Hash, size: 0, is_dir: true }] };
+        }
+        return { content: [] };
+      });
+
+      const settled: Array<{ drive: string; hashes: string[] }> = [];
+      const scanPromise = client.getCachedHashDrives(false, (drive, hashes) => {
+        settled.push({ drive, hashes: Array.from(hashes) });
+      });
+
+      await vi.advanceTimersByTimeAsync(10);
+      expect(settled).toEqual([{ drive: 'PikPak', hashes: [pikpakHash] }]);
+
+      await vi.advanceTimersByTimeAsync(5000);
+      const map = await scanPromise;
+      expect(map.get(pikpakHash)?.has('PikPak')).toBe(true);
+      expect(map.get(drive115Hash)?.has('115')).toBe(true);
+    } finally {
+      OpenListClient.clearRawUrlCache();
+      vi.useRealTimers();
+    }
+  });
+
+  it('hasCachedContent probes only candidateDrives in parallel and caches positive hits', async () => {
+    OpenListClient.clearRawUrlCache();
+    try {
+      const client = new OpenListClient('http://127.0.0.1:5244', 'mock-token');
+      const hash = 'cccccccccccccccccccccccccccccccccccccccc';
+      const listSpy = vi.spyOn(client, 'list').mockImplementation(async (dirPath: string) => {
+        if (dirPath === `/PikPak/StremList/${hash}`) {
+          return { content: [{ name: 'episode.mkv', size: 1024, is_dir: false }] };
+        }
+        throw new Error('Should not query unrelated drive');
+      });
+
+      const first = await client.hasCachedContent(hash, ['PikPak']);
+      const second = await client.hasCachedContent(hash, ['PikPak']);
+
+      expect(first).toBe(true);
+      expect(second).toBe(true);
+      expect(listSpy).toHaveBeenCalledTimes(1);
+      expect(listSpy).toHaveBeenCalledWith(`/PikPak/StremList/${hash}`, false);
+      expect(client.peekCachedContent(hash)).toBe(true);
+    } finally {
+      OpenListClient.clearRawUrlCache();
+    }
+  });
 });

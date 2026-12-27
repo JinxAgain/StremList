@@ -180,6 +180,7 @@ describe('Scraper Aggregator Service', () => {
   it('times out slow OpenList cache checks after 3.5s so stream discovery never hangs', async () => {
     vi.useFakeTimers();
     try {
+      ScraperAggregator.clearRawScrapeCache();
       const slowHash = 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee';
       const mockOpenListClient = {
         getAllCachedHashes: vi.fn().mockImplementation(
@@ -204,12 +205,166 @@ describe('Scraper Aggregator Service', () => {
       ]);
       vi.spyOn(CometScraper.prototype, 'fetchStreams').mockResolvedValue([]);
 
-      const fetchPromise = aggregator.fetchStreams('movie', 'tt1234567', 'http://127.0.0.1:7000');
+      const fetchPromise = aggregator.fetchStreamsWithMeta('movie', 'tt1234567', 'http://127.0.0.1:7000');
       await vi.advanceTimersByTimeAsync(3600);
-      const streams = await fetchPromise;
+      const res = await fetchPromise;
 
-      expect(streams).toHaveLength(1);
-      expect(streams[0].name).toContain('[PikPak🧲]');
+      expect(res.cachePending).toBe(true);
+      expect(res.streams).toHaveLength(1);
+      expect(res.streams[0].name).toContain('[PikPak🧲]');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('reports fast drive cached items even when another drive stalls past timeout', async () => {
+    vi.useFakeTimers();
+    try {
+      ScraperAggregator.clearRawScrapeCache();
+      const pikpakHash = '1234567890123456789012345678901234567890';
+      const mockOpenListClient = {
+        getCachedHashDrives: vi.fn().mockImplementation(
+          async (_forceRefresh: boolean, onDriveSettled?: (drive: string, hashes: Set<string>) => void) => {
+            // PikPak responds quickly
+            onDriveSettled?.('PikPak', new Set([pikpakHash]));
+            // 115 stalls past 3.5s
+            await new Promise((resolve) => setTimeout(resolve, 8000));
+            return new Map([[pikpakHash, new Set(['PikPak'])]]);
+          }
+        ),
+        hasCachedContent: vi.fn().mockResolvedValue(true)
+      } as any;
+
+      const aggregator = new ScraperAggregator(
+        'https://torrentio.strem.fun',
+        'https://comet.test',
+        mockOpenListClient,
+        'pikpak'
+      );
+
+      vi.spyOn(TorrentioScraper.prototype, 'fetchStreams').mockResolvedValue([
+        {
+          infoHash: pikpakHash,
+          name: 'Torrentio 1080p',
+          title: 'Friends S06E01 1080p',
+          fileIdx: 0
+        }
+      ]);
+      vi.spyOn(CometScraper.prototype, 'fetchStreams').mockResolvedValue([]);
+
+      const p = aggregator.fetchStreamsWithMeta('series', 'tt0108778:6:1', 'http://127.0.0.1:7000');
+      await vi.advanceTimersByTimeAsync(3600);
+      const res = await p;
+
+      expect(res.cachePending).toBe(true);
+      expect(res.streams[0].name).toContain('[PikPak⚡]');
+      expect(mockOpenListClient.hasCachedContent).toHaveBeenCalledWith(
+        pikpakHash,
+        expect.any(Set)
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('reuses raw scrape cache on waitForCache follow-up and returns updated cached status', async () => {
+    vi.useFakeTimers();
+    try {
+      ScraperAggregator.clearRawScrapeCache();
+      const targetHash = 'abababababababababababababababababababab';
+      let scanFinished = false;
+      const mockOpenListClient = {
+        getCachedHashDrives: vi.fn().mockImplementation(async () => {
+          if (scanFinished) return new Map([[targetHash, new Set(['PikPak'])]]);
+          await new Promise((resolve) => setTimeout(resolve, 4200));
+          scanFinished = true;
+          return new Map([[targetHash, new Set(['PikPak'])]]);
+        }),
+        hasCachedContent: vi.fn().mockResolvedValue(true)
+      } as any;
+
+      const aggregator = new ScraperAggregator(
+        'https://torrentio.strem.fun',
+        'https://comet.test',
+        mockOpenListClient,
+        'pikpak'
+      );
+
+      const torrentioSpy = vi.spyOn(TorrentioScraper.prototype, 'fetchStreams').mockResolvedValue([
+        {
+          infoHash: targetHash,
+          name: 'Torrentio 1080p',
+          title: 'Followup Test 1080p',
+          fileIdx: 0
+        }
+      ]);
+      const cometSpy = vi.spyOn(CometScraper.prototype, 'fetchStreams').mockResolvedValue([]);
+
+      const firstPromise = aggregator.fetchStreamsWithMeta('series', 'tt9999999:1:1', 'http://127.0.0.1:7000');
+      await vi.advanceTimersByTimeAsync(3600);
+      const first = await firstPromise;
+      expect(first.cachePending).toBe(true);
+      expect(first.streams[0].name).toContain('[PikPak🧲]');
+      expect(torrentioSpy).toHaveBeenCalledTimes(1);
+      expect(cometSpy).toHaveBeenCalledTimes(1);
+
+      const followupPromise = aggregator.fetchStreamsWithMeta(
+        'series',
+        'tt9999999:1:1',
+        'http://127.0.0.1:7000',
+        undefined,
+        { waitForCache: true }
+      );
+      await vi.advanceTimersByTimeAsync(5000);
+      const followup = await followupPromise;
+
+      expect(followup.cachePending).toBe(false);
+      expect(followup.streams[0].name).toContain('[PikPak⚡]');
+      // Follow-up reused raw scrape cache instead of re-scraping Torrentio/Comet
+      expect(torrentioSpy).toHaveBeenCalledTimes(1);
+      expect(cometSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('uses SWR peekCachedContent fallback when cache check times out', async () => {
+    vi.useFakeTimers();
+    try {
+      ScraperAggregator.clearRawScrapeCache();
+      const swrHash = 'cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd';
+      const mockOpenListClient = {
+        getCachedHashDrives: vi.fn().mockImplementation(
+          () => new Promise((resolve) => setTimeout(() => resolve(new Map([[swrHash, new Set(['PikPak'])]])), 9000))
+        ),
+        peekStaleCachedHashDrives: vi.fn().mockReturnValue(new Map([[swrHash, new Set(['PikPak'])]])),
+        peekCachedContent: vi.fn().mockReturnValue(true),
+        hasCachedContent: vi.fn().mockResolvedValue(true)
+      } as any;
+
+      const aggregator = new ScraperAggregator(
+        'https://torrentio.strem.fun',
+        'https://comet.test',
+        mockOpenListClient,
+        'pikpak'
+      );
+
+      vi.spyOn(TorrentioScraper.prototype, 'fetchStreams').mockResolvedValue([
+        {
+          infoHash: swrHash,
+          name: 'Torrentio 1080p',
+          title: 'SWR Movie 1080p',
+          fileIdx: 0
+        }
+      ]);
+      vi.spyOn(CometScraper.prototype, 'fetchStreams').mockResolvedValue([]);
+
+      const p = aggregator.fetchStreamsWithMeta('movie', 'tt7777777', 'http://127.0.0.1:7000');
+      await vi.advanceTimersByTimeAsync(3600);
+      const res = await p;
+
+      expect(res.cachePending).toBe(true);
+      expect(res.streams[0].name).toContain('[PikPak⚡]');
     } finally {
       vi.useRealTimers();
     }

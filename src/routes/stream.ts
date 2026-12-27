@@ -6,6 +6,7 @@ import { OpenListClient } from '../services/openlist/client.js';
 export async function handleStream(req: Request, res: Response) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Headers', '*');
+  res.setHeader('Access-Control-Expose-Headers', 'X-StremList-Cache-Pending');
   res.setHeader('Content-Type', 'application/json');
 
   try {
@@ -28,10 +29,20 @@ export async function handleStream(req: Request, res: Response) {
     const protocol = req.headers['x-forwarded-proto'] || req.protocol;
     const host = req.get('host') || `127.0.0.1:${config.port}`;
     const baseUrl = `${protocol}://${host}`;
+    const waitForCache = req.header('x-harbor-wait-cache') === '1';
 
-    console.log(`[Stream] 🎬 Stream discovery request for ${type}: "${cleanId}"`);
-    const streams = await aggregator.fetchStreams(type, cleanId, baseUrl, configParam);
-    console.log(`[Stream] ✅ Aggregated ${streams.length} unique streams for "${cleanId}"`);
+    console.log(`[Stream] 🎬 Stream discovery request for ${type}: "${cleanId}"${waitForCache ? ' (wait-cache)' : ''}`);
+    const { streams, cachePending } = await aggregator.fetchStreamsWithMeta(
+      type,
+      cleanId,
+      baseUrl,
+      configParam,
+      { waitForCache }
+    );
+    if (cachePending) {
+      res.setHeader('X-StremList-Cache-Pending', '1');
+    }
+    console.log(`[Stream] ✅ Aggregated ${streams.length} unique streams for "${cleanId}"${cachePending ? ' (cache-pending)' : ''}`);
 
     return res.json({ streams });
   } catch (error) {
