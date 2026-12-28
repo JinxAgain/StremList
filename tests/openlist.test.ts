@@ -8,10 +8,18 @@ const mockConfig: AppConfig = {
   openlistUrl: 'http://127.0.0.1:5244',
   openlistToken: 'mock-token',
   defaultDrive: '115',
+  pikpakActivateMount: '',
+  pikpakPrewarmNext: 1,
   torrentioUrl: '',
   cometUrl: '',
   pollTimeout: 2, // 2 seconds for test speed
-  pollInterval: 100 // 100ms for test speed
+  pollInterval: 100, // 100ms for test speed
+  subtitleEnabled: false,
+  subtitleLang: 'bilingual',
+  subtitleSource: 'all',
+  subtitleMaxResults: 8,
+  subtitleShowOriginal: false,
+  subtitleKeepOriginalFormat: false
 };
 
 describe('OpenList Client & Playback Resolver', () => {

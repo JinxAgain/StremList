@@ -2,6 +2,7 @@ import { Request, Response } from 'express';
 import { loadConfig } from '../config.js';
 import { OpenListClient } from '../services/openlist/client.js';
 import { PlaybackResolver } from '../services/openlist/resolver.js';
+import { ArchiveRestoringError } from '../services/openlist/pikpak-archive.js';
 import { MatchTarget } from '../services/matcher/file-matcher.js';
 
 function toValidInt(val: string | undefined): number | undefined {
@@ -87,13 +88,21 @@ export async function handlePlay(req: Request, res: Response) {
     }
   });
 
+  const cacheControl = String(req.header('cache-control') || '').toLowerCase();
+  const bypassCache =
+    cacheControl.includes('no-cache') ||
+    cacheControl.includes('no-store') ||
+    req.header('x-harbor-archive-probe') === '1' ||
+    req.query.nocache === '1';
+
   try {
     const playUrl = await resolver.resolvePlayUrl(
       infoHash,
       target,
       (fn) => {
         abortHandler = fn;
-      }
+      },
+      { bypassCache }
     );
 
     abortHandler = null;
@@ -103,10 +112,39 @@ export async function handlePlay(req: Request, res: Response) {
     if (error.message === 'CLIENT_ABORTED' && (req.destroyed || res.writableEnded)) {
       return;
     }
-    console.error(`[Play] ❌ Playback failed for ${infoHash}: ${error.message}`);
     if (res.headersSent || res.writableEnded) {
       return;
     }
+    if (error instanceof ArchiveRestoringError) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      res.setHeader('X-Oss-Storage-Class', 'Archive');
+      res.setHeader('X-Xos-Err-Desc', '5');
+      if (error.host) {
+        res.setHeader('X-Archive-Host', error.host);
+      }
+      if (error.activationTriggered) {
+        res.setHeader('X-Oss-Restore', 'ongoing-request="true"');
+        res.setHeader('X-Archive-Activation', 'triggered');
+        res.setHeader('Retry-After', String(error.retryAfterSec));
+        console.log(
+          `[Play] 🧊 Archived file "${error.fileName}" is being reactivated; returning 503 with Retry-After=${error.retryAfterSec}s`
+        );
+        return res
+          .status(503)
+          .send('Cloud file is archived and is now being reactivated. Please retry shortly.');
+      }
+      res.setHeader('X-Archive-Activation', 'unconfigured');
+      console.warn(
+        `[Play] 🧊 Archived file "${error.fileName}" needs activation, but no auxiliary PikPak mount is configured.`
+      );
+      return res
+        .status(503)
+        .send(
+          'Cloud file is archived and requires activation. Add a secondary PikPak mount with "Disable media link" enabled in OpenList (e.g. /PikPak-Activate), or open the file once in PikPak.'
+        );
+    }
+    console.error(`[Play] ❌ Playback failed for ${infoHash}: ${error.message}`);
     if (error.message === 'EPISODE_NOT_FOUND') {
       return res.status(404).send(
         'Requested episode or file was not found in the cloud folder after refreshing. Please try another stream source.'

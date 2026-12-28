@@ -7,6 +7,18 @@ import {
   parseSeasonFromText,
   isExtrasDirectory
 } from '../matcher/file-matcher.js';
+import {
+  ArchiveRestoringError,
+  clearArchiveActivatorState,
+  extractPikPakFileKey,
+  isPikPakCdnUrl,
+  isPikPakPath,
+  markActivating,
+  markWarm,
+  prewarmNextEpisodes,
+  probePikPakStream,
+  triggerActivation
+} from './pikpak-archive.js';
 
 export function normalizeDriveName(drive: string): string {
   const lower = drive.toLowerCase();
@@ -40,6 +52,7 @@ export function clearPlayUrlCache(): void {
   playUrlCache.clear();
   inFlightResolutions.clear();
   recentOfflineTasks.clear();
+  clearArchiveActivatorState();
 }
 
 function buildCacheKey(infoHash: string, target: MatchTarget): string {
@@ -114,18 +127,24 @@ export class PlaybackResolver {
   async resolvePlayUrl(
     infoHash: string,
     target: MatchTarget,
-    onAbort?: (abortHandler: () => void) => void
+    onAbort?: (abortHandler: () => void) => void,
+    options?: { bypassCache?: boolean }
   ): Promise<string> {
     const cacheKey = buildCacheKey(infoHash, target);
+    const bypassCache = Boolean(options?.bypassCache);
     const now = Date.now();
 
     // 1. Check in-memory URL cache (10 minutes TTL) to prevent hammering OpenList & PikPak
-    const cachedEntry = playUrlCache.get(cacheKey);
-    if (cachedEntry && cachedEntry.expiresAt > now) {
-      console.log(
-        `[Resolver] ⚡ Returning cached play URL for ${infoHash} (expires in ${Math.round((cachedEntry.expiresAt - now) / 1000)}s)`
-      );
-      return cachedEntry.url;
+    if (bypassCache) {
+      playUrlCache.delete(cacheKey);
+    } else {
+      const cachedEntry = playUrlCache.get(cacheKey);
+      if (cachedEntry && cachedEntry.expiresAt > now) {
+        console.log(
+          `[Resolver] ⚡ Returning cached play URL for ${infoHash} (expires in ${Math.round((cachedEntry.expiresAt - now) / 1000)}s)`
+        );
+        return cachedEntry.url;
+      }
     }
 
     // 2. Coalesce concurrent in-flight resolutions with reference-counted abort
@@ -141,15 +160,20 @@ export class PlaybackResolver {
     } else {
       const subscribers = new Set<symbol>([subId]);
       let abortUnderlying: (() => void) | null = null;
-      const resolutionPromise = this.doResolvePlayUrl(infoHash, target, (fn) => {
-        abortUnderlying = fn;
-        if (entry) {
-          entry.abortUnderlying = fn;
-          if (entry.subscribers.size === 0) {
-            fn();
+      const resolutionPromise = this.doResolvePlayUrl(
+        infoHash,
+        target,
+        (fn) => {
+          abortUnderlying = fn;
+          if (entry) {
+            entry.abortUnderlying = fn;
+            if (entry.subscribers.size === 0) {
+              fn();
+            }
           }
-        }
-      });
+        },
+        { bypassCache }
+      );
       entry = {
         promise: resolutionPromise,
         subscribers,
@@ -198,11 +222,96 @@ export class PlaybackResolver {
     }
   }
 
+  private async resolveVerifiedRawUrl(
+    matched: PlayableCandidateItem,
+    candidates: PlayableCandidateItem[],
+    target: MatchTarget,
+    bypassCache: boolean
+  ): Promise<string | null> {
+    if (!isPikPakPath(matched.fullPath)) {
+      return await this.client.getRawUrl(matched.fullPath, { bypassCache });
+    }
+
+    // Avoid prematurely caching unverified PikPak URLs so cold-file retries always see live state
+    const rawUrl = await this.client.getRawUrl(matched.fullPath, {
+      bypassCache: true,
+      skipCacheWrite: true
+    });
+    if (!rawUrl) {
+      return null;
+    }
+
+    if (!isPikPakCdnUrl(rawUrl)) {
+      return rawUrl;
+    }
+
+    const fileKey = extractPikPakFileKey(rawUrl, matched.fullPath);
+    const probe = await probePikPakStream(rawUrl);
+
+    if (probe.state === 'cold') {
+      this.client.evictRawUrl(matched.fullPath);
+      const activateMount = await this.client.getPikPakActivateMount(this.config.pikpakActivateMount);
+
+      let activationTriggered = false;
+      let hasActivateMount = Boolean(activateMount);
+
+      if (probe.errDesc === '5') {
+        // Primary mount itself returned X-Xos-Err-Desc: 5 (single-mount FETCH setup)
+        activationTriggered = true;
+        hasActivateMount = true;
+        markActivating(fileKey, probe.host);
+      } else if (activateMount) {
+        const result = await triggerActivation(
+          this.client,
+          matched.fullPath,
+          activateMount,
+          fileKey,
+          probe.host
+        );
+        activationTriggered = result.triggered;
+      } else {
+        console.warn(
+          `[PikPak] Archived file "${matched.file.name}" detected, but no auxiliary activate mount is configured.`
+        );
+      }
+
+      throw new ArchiveRestoringError({
+        host: probe.host,
+        fileName: matched.file.name,
+        activationTriggered,
+        hasActivateMount,
+        retryAfterSec: 15
+      });
+    }
+
+    markWarm(fileKey);
+
+    if (
+      target.type === 'series' &&
+      this.config.pikpakPrewarmNext > 0 &&
+      candidates.length > 1
+    ) {
+      void prewarmNextEpisodes({
+        client: this.client,
+        candidates,
+        currentTarget: target,
+        prewarmCount: this.config.pikpakPrewarmNext,
+        configuredActivateMount: this.config.pikpakActivateMount
+      }).catch(() => {});
+    }
+
+    return rawUrl;
+  }
+
   private async scanPlayableInPath(
     dirPath: string,
     target: MatchTarget,
     refresh = false
-  ): Promise<{ hasEntries: boolean; matched: { fullPath: string; file: FileItem } | null }> {
+  ): Promise<{
+    hasEntries: boolean;
+    matched: PlayableCandidateItem | null;
+    candidates: PlayableCandidateItem[];
+  }> {
     const skipExtras = !(target.type === 'series' && target.season === 0);
     const { hasEntries, candidates } = await scanCandidatesRecursive(
       this.client,
@@ -213,27 +322,27 @@ export class PlaybackResolver {
       3
     );
     if (candidates.length === 0) {
-      return { hasEntries, matched: null };
+      return { hasEntries, matched: null, candidates: [] };
     }
 
     const matched = matchPlayableCandidate(candidates, target);
-    return { hasEntries, matched: matched || null };
+    return { hasEntries, matched: matched || null, candidates };
   }
 
   private async findPlayableInPath(
     dirPath: string,
     target: MatchTarget,
     refresh = false
-  ): Promise<{ fullPath: string; file: FileItem } | null> {
-    const { matched } = await this.scanPlayableInPath(dirPath, target, refresh);
-    return matched;
+  ): Promise<{ matched: PlayableCandidateItem | null; candidates: PlayableCandidateItem[] }> {
+    const { matched, candidates } = await this.scanPlayableInPath(dirPath, target, refresh);
+    return { matched, candidates };
   }
 
   private async findPlayableByTitleInDir(
     dirPath: string,
     target: MatchTarget,
     refresh = false
-  ): Promise<{ fullPath: string; file: FileItem } | null> {
+  ): Promise<{ matched: PlayableCandidateItem; candidates: PlayableCandidateItem[] } | null> {
     if (!target.title) return null;
     const listResult = await this.client.list(dirPath, refresh).catch(() => ({ content: [] }));
     const items = listResult.content || [];
@@ -248,7 +357,7 @@ export class PlaybackResolver {
       if (matches) {
         const subPath = `${dirPath.replace(/\/+$/, '')}/${subDir.name}`;
         const found = await this.findPlayableInPath(subPath, target, refresh);
-        if (found) return found;
+        if (found.matched) return { matched: found.matched, candidates: found.candidates };
       }
     }
     return null;
@@ -257,9 +366,11 @@ export class PlaybackResolver {
   private async doResolvePlayUrl(
     infoHash: string,
     target: MatchTarget,
-    onAbort?: (abortHandler: () => void) => void
+    onAbort?: (abortHandler: () => void) => void,
+    options?: { bypassCache?: boolean }
   ): Promise<string> {
-    const mountedDrives = await this.client.getMountedDrives();
+    const bypassCache = Boolean(options?.bypassCache);
+    const mountedDrives = await this.client.getMountedDrives(false, this.config.pikpakActivateMount);
     const primaryDrive = normalizeDriveName(this.config.defaultDrive || '115');
 
     // Ensure primaryDrive is checked first, followed by all other mounted drives
@@ -288,6 +399,7 @@ export class PlaybackResolver {
       // Quick check using local OpenList index first
       const cachedScan = await this.scanPlayableInPath(drivePath, target, false);
       let matched = cachedScan.matched;
+      let matchedCandidates = cachedScan.candidates;
       let hashDirExists = cachedScan.hasEntries;
 
       if (!matched && !hashDirExists && !isRecentTask) {
@@ -308,6 +420,7 @@ export class PlaybackResolver {
         }
         const liveScan = await this.scanPlayableInPath(drivePath, target, true);
         matched = liveScan.matched;
+        matchedCandidates = liveScan.candidates;
         if (liveScan.hasEntries) {
           hashDirExists = true;
         }
@@ -319,7 +432,7 @@ export class PlaybackResolver {
 
       if (matched) {
         console.log(`[Resolver] ⚡ Cache HIT in drive "${drive}"! Found: ${matched.file.name}`);
-        const rawUrl = await this.client.getRawUrl(matched.fullPath);
+        const rawUrl = await this.resolveVerifiedRawUrl(matched, matchedCandidates, target, bypassCache);
         if (rawUrl) {
           console.log(`[Resolver] 🚀 Direct URL retrieved: ${rawUrl}`);
           return rawUrl;
@@ -333,8 +446,13 @@ export class PlaybackResolver {
         const parentDir = `/${drive}/StremList`;
         const titleCached = await this.findPlayableByTitleInDir(parentDir, target, false);
         if (titleCached) {
-          console.log(`[Resolver] ⚡ Cache HIT in drive "${drive}" by title match! Found: ${titleCached.file.name}`);
-          const rawUrl = await this.client.getRawUrl(titleCached.fullPath);
+          console.log(`[Resolver] ⚡ Cache HIT in drive "${drive}" by title match! Found: ${titleCached.matched.file.name}`);
+          const rawUrl = await this.resolveVerifiedRawUrl(
+            titleCached.matched,
+            titleCached.candidates,
+            target,
+            bypassCache
+          );
           if (rawUrl) {
             console.log(`[Resolver] 🚀 Direct URL retrieved: ${rawUrl}`);
             return rawUrl;
@@ -434,14 +552,20 @@ export class PlaybackResolver {
           }
 
           // Now force-refresh the target hash directory (and its nested folders)
-          let readyFile = (await this.scanPlayableInPath(targetPath, target, true)).matched;
+          const pollScan = await this.scanPlayableInPath(targetPath, target, true);
+          let readyFile = pollScan.matched;
+          let readyCandidates = pollScan.candidates;
 
           // If targetPath is still empty on every 3rd attempt, re-refresh parentPrimary in case
           // the cloud drive recreated the folder or dropped the file directly in parentPrimary
           if (!readyFile && pollAttempts % 3 === 0) {
             hashDirSeenInParent = false;
             if (target.title && !isExistingFolderRetry) {
-              readyFile = await this.findPlayableByTitleInDir(parentPrimary, target, true);
+              const foundByTitle = await this.findPlayableByTitleInDir(parentPrimary, target, true);
+              if (foundByTitle) {
+                readyFile = foundByTitle.matched;
+                readyCandidates = foundByTitle.candidates;
+              }
             }
           }
 
@@ -450,7 +574,12 @@ export class PlaybackResolver {
             console.log(
               `[Resolver] 🎉 File ready! "${readyFile.file.name}" (${(readyFile.file.size / (1024 * 1024 * 1024)).toFixed(2)} GB)`
             );
-            const rawUrl = await this.client.getRawUrl(readyFile.fullPath);
+            const rawUrl = await this.resolveVerifiedRawUrl(
+              readyFile,
+              readyCandidates,
+              target,
+              bypassCache
+            );
             if (rawUrl) {
               console.log(`[Resolver] 🚀 302 Redirect URL ready: ${rawUrl}`);
               resolve(rawUrl);
@@ -458,6 +587,10 @@ export class PlaybackResolver {
             }
           }
         } catch (err: any) {
+          if (err instanceof ArchiveRestoringError) {
+            reject(err);
+            return;
+          }
           console.warn(`[Resolver] Polling transient error: ${err.message}`);
         }
 

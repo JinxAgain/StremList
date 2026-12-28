@@ -11,6 +11,8 @@ export interface AppConfig {
   openlistUsername?: string;
   openlistPassword?: string;
   defaultDrive: '115' | 'pikpak';
+  pikpakActivateMount: string;
+  pikpakPrewarmNext: number;
   torrentioUrl: string;
   cometUrl: string;
   pollTimeout: number; // in seconds, default 25
@@ -30,6 +32,8 @@ const DEFAULT_CONFIG: AppConfig = {
   openlistUrl: 'http://127.0.0.1:5244',
   openlistToken: '',
   defaultDrive: '115',
+  pikpakActivateMount: '',
+  pikpakPrewarmNext: 1,
   torrentioUrl: 'https://torrentio.strem.fun',
   cometUrl: 'https://comet.elfhosted.com',
   pollTimeout: 25,
@@ -47,6 +51,22 @@ const DEFAULT_CONFIG: AppConfig = {
 function cleanUrl(url?: string): string {
   if (!url) return '';
   return url.trim().replace(/\/+$/, '').replace(/\/manifest\.json$/i, '').replace(/\/+$/, '');
+}
+
+function clampPrewarmNext(value: unknown, fallback: number): number {
+  if (value === undefined || value === null || String(value).trim() === '') {
+    return fallback;
+  }
+  const parsed = parseInt(String(value), 10);
+  if (!Number.isFinite(parsed)) {
+    return fallback;
+  }
+  return Math.max(0, Math.min(3, parsed));
+}
+
+function cleanMountName(value?: string): string {
+  if (!value) return '';
+  return value.trim().replace(/^\/+|\/+$/g, '');
 }
 
 export function saveConfigToEnv(updates: Record<string, string | number | undefined>): void {
@@ -81,6 +101,8 @@ export function loadConfig(rawConfigStr?: string): AppConfig {
     openlistUsername: process.env.OPENLIST_USERNAME?.trim() || '',
     openlistPassword: process.env.OPENLIST_PASSWORD || '',
     defaultDrive: (process.env.DEFAULT_DRIVE?.toLowerCase() === 'pikpak' ? 'pikpak' : '115') as '115' | 'pikpak',
+    pikpakActivateMount: cleanMountName(process.env.PIKPAK_ACTIVATE_MOUNT) || DEFAULT_CONFIG.pikpakActivateMount,
+    pikpakPrewarmNext: clampPrewarmNext(process.env.PIKPAK_PREWARM_NEXT, DEFAULT_CONFIG.pikpakPrewarmNext),
     torrentioUrl: process.env.TORRENTIO_URL !== undefined ? cleanUrl(process.env.TORRENTIO_URL) : DEFAULT_CONFIG.torrentioUrl,
     cometUrl: process.env.COMET_URL !== undefined ? cleanUrl(process.env.COMET_URL) : DEFAULT_CONFIG.cometUrl,
     pollTimeout: Number(process.env.POLL_TIMEOUT) || DEFAULT_CONFIG.pollTimeout,
@@ -131,6 +153,8 @@ export function loadConfig(rawConfigStr?: string): AppConfig {
       openlistUsername: envConfig.openlistUsername,
       openlistPassword: envConfig.openlistPassword,
       defaultDrive: parsed.defaultDrive?.toLowerCase() === 'pikpak' ? 'pikpak' : (parsed.defaultDrive ? '115' : envConfig.defaultDrive),
+      pikpakActivateMount: parsed.pikpakActivateMount !== undefined ? cleanMountName(String(parsed.pikpakActivateMount)) : envConfig.pikpakActivateMount,
+      pikpakPrewarmNext: clampPrewarmNext(parsed.pikpakPrewarmNext, envConfig.pikpakPrewarmNext),
       torrentioUrl: cleanUrl(parsed.torrentioUrl) || envConfig.torrentioUrl,
       cometUrl: cleanUrl(parsed.cometUrl) || envConfig.cometUrl,
       pollTimeout: Number(parsed.pollTimeout) || envConfig.pollTimeout,
@@ -155,6 +179,8 @@ export function encodeConfig(config: Partial<AppConfig>): string {
   if (config.openlistUrl) cleanConfig.openlistUrl = cleanUrl(config.openlistUrl);
   if (config.openlistToken) cleanConfig.openlistToken = config.openlistToken.trim();
   if (config.defaultDrive) cleanConfig.defaultDrive = config.defaultDrive;
+  if (config.pikpakActivateMount) cleanConfig.pikpakActivateMount = cleanMountName(config.pikpakActivateMount);
+  if (config.pikpakPrewarmNext !== undefined) cleanConfig.pikpakPrewarmNext = clampPrewarmNext(config.pikpakPrewarmNext, DEFAULT_CONFIG.pikpakPrewarmNext);
   if (config.torrentioUrl) cleanConfig.torrentioUrl = cleanUrl(config.torrentioUrl);
   if (config.cometUrl) cleanConfig.cometUrl = cleanUrl(config.cometUrl);
   if (config.pollTimeout) cleanConfig.pollTimeout = config.pollTimeout;

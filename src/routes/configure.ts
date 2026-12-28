@@ -38,6 +38,11 @@ export function handleConfigure(_req: Request, res: Response) {
       html = html.replace('<option value="115" selected>', '<option value="115">');
       html = html.replace('<option value="pikpak">', '<option value="pikpak" selected>');
     }
+    if (config.pikpakActivateMount) {
+      const safeMount = config.pikpakActivateMount.replace(/["'&<>]/g, '');
+      html = html.replace('id="pikpakActivateMount"', () => `id="pikpakActivateMount" value="${safeMount}"`);
+    }
+    html = html.replace(`id="pikpakPrewarmNext_${config.pikpakPrewarmNext}"`, `id="pikpakPrewarmNext_${config.pikpakPrewarmNext}" selected`);
     if (config.torrentioUrl) {
       html = html.replace('value="https://torrentio.strem.fun"', `value="${config.torrentioUrl}"`);
     }
@@ -84,6 +89,8 @@ export async function handleSaveConfig(req: Request, res: Response) {
       openlistUrl,
       openlistToken,
       defaultDrive,
+      pikpakActivateMount,
+      pikpakPrewarmNext,
       torrentioUrl,
       cometUrl,
       subtitleEnabled,
@@ -100,6 +107,14 @@ export async function handleSaveConfig(req: Request, res: Response) {
     if (openlistUrl) updates['OPENLIST_URL'] = openlistUrl.trim().replace(/\/+$/, '');
     if (openlistToken !== undefined) updates['OPENLIST_TOKEN'] = openlistToken.trim();
     if (defaultDrive) updates['DEFAULT_DRIVE'] = defaultDrive.toLowerCase() === 'pikpak' ? 'pikpak' : '115';
+    if (pikpakActivateMount !== undefined) {
+      updates['PIKPAK_ACTIVATE_MOUNT'] = String(pikpakActivateMount).trim().replace(/^\/+|\/+$/g, '');
+    }
+    if (pikpakPrewarmNext !== undefined) {
+      const parsedPrewarm = parseInt(String(pikpakPrewarmNext), 10);
+      const clampedPrewarm = Number.isFinite(parsedPrewarm) ? Math.max(0, Math.min(3, parsedPrewarm)) : 1;
+      updates['PIKPAK_PREWARM_NEXT'] = String(clampedPrewarm);
+    }
     if (torrentioUrl !== undefined) updates['TORRENTIO_URL'] = torrentioUrl.trim().replace(/\/+$/, '').replace(/\/manifest\.json$/i, '').replace(/\/+$/, '');
     if (cometUrl !== undefined) updates['COMET_URL'] = cometUrl.trim().replace(/\/+$/, '').replace(/\/manifest\.json$/i, '').replace(/\/+$/, '');
 
@@ -199,22 +214,44 @@ export async function handleOpenListTest(req: Request, res: Response) {
 
     if (listRes.data && listRes.data.code === 200) {
       const items = listRes.data.data?.content || [];
-      const drives = items.filter((i: any) => i.is_dir).map((i: any) => i.name);
+      const rawDrives: string[] = items.filter((i: any) => i.is_dir).map((i: any) => i.name);
 
       let proxyNotice: string | undefined;
-      const has115 = drives.some((d: string) => d.toLowerCase().includes('115'));
-      const hasPikPak = drives.some((d: string) => d.toLowerCase().includes('pikpak'));
+      let activateMount: string | null = null;
+      const has115 = rawDrives.some((d: string) => d.toLowerCase().includes('115'));
+      const hasPikPak = rawDrives.some((d: string) => d.toLowerCase().includes('pikpak'));
       if ((has115 || hasPikPak) && token) {
         try {
           const client = new OpenListClient(cleanUrl, token);
-          const enabled = await client.ensure115WebProxy();
-          if (enabled) {
-            proxyNotice = '已自动检测并优化网盘配置（115 Web本地代理 / PikPak媒体直链），Stremio 可直接流畅播放！';
+          const notices: string[] = [];
+          if (has115) {
+            const enabled = await client.ensure115WebProxy();
+            if (enabled) {
+              notices.push('115 Web 本地代理已自动检查并优化');
+            }
+          }
+          if (hasPikPak) {
+            const config = loadConfig();
+            activateMount = await client.getPikPakActivateMount(config.pikpakActivateMount, true);
+            if (activateMount) {
+              notices.push(`PikPak 双挂载自动激活已就绪（辅助挂载: /${activateMount}）`);
+            } else {
+              notices.push(
+                '提示：如需自动激活 PikPak 冷文件，请在 OpenList 新增第二个 PikPak 挂载（如 /PikPak-Activate）并勾选“禁用媒体链接”'
+              );
+            }
+          }
+          if (notices.length > 0) {
+            proxyNotice = notices.join('；');
           }
         } catch {}
       }
 
-      return res.json({ success: true, drives, proxyNotice });
+      const drives = activateMount
+        ? rawDrives.filter((d) => d.toLowerCase() !== activateMount!.toLowerCase())
+        : rawDrives;
+
+      return res.json({ success: true, drives, activateMount, proxyNotice });
     }
 
     return res.json({

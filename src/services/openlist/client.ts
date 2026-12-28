@@ -22,12 +22,63 @@ export function getToolCandidates(drive: string): string[] {
   return [drive];
 }
 
+function cleanMountPath(value: string): string {
+  return value.trim().replace(/^\/+|\/+$/g, '');
+}
+
+function parseStorageAddition(addition: unknown): Record<string, any> {
+  if (!addition) return {};
+  if (typeof addition === 'object') return addition as Record<string, any>;
+  if (typeof addition === 'string') {
+    try {
+      const parsed = JSON.parse(addition);
+      return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+  return {};
+}
+
+function isPikPakStorage(storage: any): boolean {
+  return Boolean(
+    (storage?.driver && String(storage.driver).toLowerCase().includes('pikpak')) ||
+    (storage?.mount_path && String(storage.mount_path).toLowerCase().includes('pikpak'))
+  );
+}
+
+function detectActivateMountFromStorages(storages: any[]): string | null {
+  const pikpakEntries = storages
+    .filter((storage) => !storage?.disabled && storage?.mount_path && isPikPakStorage(storage))
+    .map((storage) => {
+      const addition = parseStorageAddition(storage.addition);
+      const disableMediaLink = Boolean(
+        storage.disable_media_link !== undefined ? storage.disable_media_link : addition.disable_media_link
+      );
+      return {
+        mount: cleanMountPath(String(storage.mount_path)),
+        disableMediaLink
+      };
+    })
+    .filter((entry) => entry.mount.length > 0);
+
+  if (pikpakEntries.length < 2) return null;
+
+  const mediaEnabled = pikpakEntries.filter((entry) => !entry.disableMediaLink);
+  const fetchOnly = pikpakEntries.filter((entry) => entry.disableMediaLink);
+  if (mediaEnabled.length === 0 || fetchOnly.length === 0) return null;
+
+  const preferred = fetchOnly.find((entry) => /activate|fetch|cold/i.test(entry.mount));
+  return (preferred || fetchOnly[0]).mount;
+}
+
 export class OpenListClient {
   private http: AxiosInstance;
   private static proxyChecked = false;
   private static mountedDrivesCache: { drives: string[]; expiresAt: number } | null = null;
   private static lastKnownDrives: string[] | null = null;
   private static mountedDrivesInFlight: Promise<string[]> | null = null;
+  private static detectedPikPakActivateMount: { mount: string | null; expiresAt: number } | null = null;
 
   private static cachedHashDrivesCache: {
     map: Map<string, Set<string>>;
@@ -80,7 +131,43 @@ export class OpenListClient {
     return entry?.hasContent;
   }
 
-  async getMountedDrives(forceRefresh = false): Promise<string[]> {
+  async getPikPakActivateMount(configuredMount?: string, forceRefresh = false): Promise<string | null> {
+    const explicit = configuredMount ? cleanMountPath(configuredMount) : '';
+    if (explicit) {
+      return explicit;
+    }
+
+    const now = Date.now();
+    if (
+      !forceRefresh &&
+      OpenListClient.detectedPikPakActivateMount &&
+      OpenListClient.detectedPikPakActivateMount.expiresAt > now
+    ) {
+      return OpenListClient.detectedPikPakActivateMount.mount;
+    }
+
+    try {
+      const res = await this.http.get('/api/admin/storage/list', { timeout: 4000 });
+      if (res.data?.code === 200 && Array.isArray(res.data.data?.content)) {
+        const mount = detectActivateMountFromStorages(res.data.data.content);
+        OpenListClient.detectedPikPakActivateMount = {
+          mount,
+          expiresAt: Date.now() + OpenListClient.MOUNTED_DRIVES_TTL_MS
+        };
+        return mount;
+      }
+    } catch {
+      // Non-admin token or admin endpoint inaccessible
+    }
+
+    OpenListClient.detectedPikPakActivateMount = {
+      mount: null,
+      expiresAt: Date.now() + OpenListClient.MOUNTED_DRIVES_TTL_MS
+    };
+    return null;
+  }
+
+  async getMountedDrives(forceRefresh = false, configuredActivateMount?: string): Promise<string[]> {
     const now = Date.now();
     if (!forceRefresh && OpenListClient.mountedDrivesCache && OpenListClient.mountedDrivesCache.expiresAt > now) {
       return OpenListClient.mountedDrivesCache.drives;
@@ -92,14 +179,22 @@ export class OpenListClient {
 
     const fetchPromise = (async () => {
       const drives: string[] = [];
+      let activateMount: string | null = null;
+      const explicitActivate = cleanMountPath(configuredActivateMount ?? process.env.PIKPAK_ACTIVATE_MOUNT ?? '');
 
       // 1. Try /api/admin/storage/list
       try {
         const res = await this.http.get('/api/admin/storage/list', { timeout: 4000 });
         if (res.data?.code === 200 && Array.isArray(res.data.data?.content)) {
-          for (const storage of res.data.data.content) {
+          const storages = res.data.data.content;
+          activateMount = explicitActivate || detectActivateMountFromStorages(storages);
+          OpenListClient.detectedPikPakActivateMount = {
+            mount: detectActivateMountFromStorages(storages),
+            expiresAt: Date.now() + OpenListClient.MOUNTED_DRIVES_TTL_MS
+          };
+          for (const storage of storages) {
             if (!storage.disabled && storage.mount_path) {
-              const clean = storage.mount_path.replace(/^\/+|\/+$/g, '');
+              const clean = cleanMountPath(storage.mount_path);
               if (clean && !drives.includes(clean)) {
                 drives.push(clean);
               }
@@ -116,13 +211,23 @@ export class OpenListClient {
           const rootListing = await this.list('/', forceRefresh);
           for (const item of rootListing.content || []) {
             if (item.is_dir && item.name) {
-              const clean = item.name.replace(/^\/+|\/+$/g, '');
+              const clean = cleanMountPath(item.name);
               if (clean && !drives.includes(clean)) {
                 drives.push(clean);
               }
             }
           }
         } catch {}
+      }
+
+      // Exclude auxiliary PikPak activation mount only when at least one other mount remains
+      const excludeMount = activateMount || explicitActivate;
+      if (excludeMount && drives.length > 1) {
+        const filtered = drives.filter((d) => d.toLowerCase() !== excludeMount.toLowerCase());
+        if (filtered.length > 0) {
+          drives.length = 0;
+          drives.push(...filtered);
+        }
       }
 
       // 3. Fallback to last known drives before falling back to DEFAULT_DRIVE
@@ -524,10 +629,6 @@ export class OpenListClient {
             (storage.driver && storage.driver.toLowerCase().includes('115')) ||
             (storage.mount_path && storage.mount_path.toLowerCase().includes('115'));
 
-          const isPikPak =
-            (storage.driver && storage.driver.toLowerCase().includes('pikpak')) ||
-            (storage.mount_path && storage.mount_path.toLowerCase().includes('pikpak'));
-
           if (is115) {
             const needsProxy = !storage.web_proxy || storage.webdav_policy !== 'native_proxy';
             if (needsProxy) {
@@ -553,28 +654,6 @@ export class OpenListClient {
               }
             }
           }
-
-          if (isPikPak && storage.disable_media_link) {
-            console.log(
-              `[OpenList] 🔧 Found PikPak storage "${storage.mount_path}" (id: ${storage.id}) with "Disable media link" turned on. Auto-disabling...`
-            );
-            const getRes = await this.http.get(`/api/admin/storage/get?id=${storage.id}`);
-            if (getRes.data?.code === 200 && getRes.data.data) {
-              const item = getRes.data.data;
-              item.disable_media_link = false;
-              const updateRes = await this.http.post('/api/admin/storage/update', item);
-              if (updateRes.data?.code === 200) {
-                console.log(`[OpenList] ✅ Successfully turned off "Disable media link" for PikPak storage in OpenList!`);
-              } else {
-                anyFailed = true;
-                console.warn(
-                  `[OpenList] ⚠️ Could not auto-update PikPak storage: ${updateRes.data?.message}`
-                );
-              }
-            } else {
-              anyFailed = true;
-            }
-          }
         }
         if (!anyFailed) {
           OpenListClient.proxyChecked = true;
@@ -595,6 +674,7 @@ export class OpenListClient {
     OpenListClient.mountedDrivesCache = null;
     OpenListClient.lastKnownDrives = null;
     OpenListClient.mountedDrivesInFlight = null;
+    OpenListClient.detectedPikPakActivateMount = null;
     OpenListClient.cachedHashDrivesCache = null;
     OpenListClient.lastKnownHashDrives = null;
     OpenListClient.cachedHashDrivesInFlight = null;
@@ -604,10 +684,55 @@ export class OpenListClient {
     OpenListClient.proxyChecked = false;
   }
 
-  async getRawUrl(path: string): Promise<string | null> {
-    const cached = OpenListClient.rawUrlCache.get(path);
-    if (cached && cached.expiresAt > Date.now()) {
-      return cached.url;
+  evictRawUrl(path: string): void {
+    OpenListClient.rawUrlCache.delete(path);
+  }
+
+  async getRawUrlFromActivateMount(primaryPath: string, activateMount: string): Promise<string | null> {
+    const cleanMount = cleanMountPath(activateMount);
+    if (!cleanMount) return null;
+
+    const normalized = primaryPath.startsWith('/') ? primaryPath : `/${primaryPath}`;
+    const segments = normalized.split('/').filter(Boolean);
+    if (segments.length < 2) return null;
+
+    const activatePath = `/${cleanMount}/${segments.slice(1).join('/')}`;
+    const cleanBase = this.baseUrl.replace(/\/+$/, '');
+
+    const fetchOnce = async (): Promise<string | null> => {
+      const data = await this.request<OpenListGetData>('/api/fs/get', { path: activatePath });
+      if (data && data.code === 200 && data.data?.raw_url) {
+        const rawUrl = data.data.raw_url;
+        return rawUrl.startsWith('/') ? `${cleanBase}${rawUrl}` : rawUrl;
+      }
+      return null;
+    };
+
+    const firstTry = await fetchOnce();
+    if (firstTry) return firstTry;
+
+    // Newly offlined folders may not be in the auxiliary mount's VFS cache yet
+    const parentDir = `/${cleanMount}/${segments.slice(1, -1).join('/')}`;
+    const parentListing = await this.list(parentDir, true).catch(() => ({ content: [] }));
+    if ((parentListing.content || []).length === 0) {
+      await this.list(`/${cleanMount}/StremList`, true).catch(() => {});
+    }
+
+    return await fetchOnce();
+  }
+
+  async getRawUrl(
+    path: string,
+    options?: { bypassCache?: boolean; skipCacheWrite?: boolean }
+  ): Promise<string | null> {
+    const bypassCache = Boolean(options?.bypassCache);
+    const skipCacheWrite = Boolean(options?.skipCacheWrite);
+
+    if (!bypassCache) {
+      const cached = OpenListClient.rawUrlCache.get(path);
+      if (cached && cached.expiresAt > Date.now()) {
+        return cached.url;
+      }
     }
 
     const data = await this.request<OpenListGetData>('/api/fs/get', { path });
@@ -633,10 +758,12 @@ export class OpenListClient {
         if (data.data.sign) {
           const proxyUrl = `${cleanBase}/d${encodeURI(path)}?sign=${data.data.sign}`;
           console.log(`[OpenList] 🛡️ 115 stream route: using OpenList local proxy stream to prevent 403 hotlink rejection`);
-          OpenListClient.rawUrlCache.set(path, {
-            url: proxyUrl,
-            expiresAt: Date.now() + 10 * 60 * 1000
-          });
+          if (!skipCacheWrite) {
+            OpenListClient.rawUrlCache.set(path, {
+              url: proxyUrl,
+              expiresAt: Date.now() + 10 * 60 * 1000
+            });
+          }
           return proxyUrl;
         }
 
@@ -647,10 +774,12 @@ export class OpenListClient {
       }
 
       if (rawUrl) {
-        OpenListClient.rawUrlCache.set(path, {
-          url: rawUrl,
-          expiresAt: Date.now() + 10 * 60 * 1000
-        });
+        if (!skipCacheWrite) {
+          OpenListClient.rawUrlCache.set(path, {
+            url: rawUrl,
+            expiresAt: Date.now() + 10 * 60 * 1000
+          });
+        }
         return rawUrl;
       }
     }
