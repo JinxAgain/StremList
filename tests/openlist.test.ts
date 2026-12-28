@@ -796,4 +796,328 @@ describe('OpenList Client & Playback Resolver', () => {
       OpenListClient.clearRawUrlCache();
     }
   });
+
+  it('pre-creates target folder and refreshes parent before addOfflineDownload without immediate parent refresh on first poll', async () => {
+    const client = new OpenListClient('http://127.0.0.1:5244', 'mock-token');
+    const hash = 'racefixhash11111111111111111111111111111';
+    const parentDir = '/PikPak/StremList';
+    const targetPath = `${parentDir}/${hash}`;
+    const events: string[] = [];
+    let targetCreated = false;
+    let offlineSubmitted = false;
+
+    vi.spyOn(client, 'getMountedDrives').mockResolvedValue(['PikPak']);
+    vi.spyOn(client, 'getOfflineTaskState').mockResolvedValue('none');
+    vi.spyOn(client, 'mkdir').mockImplementation(async (dirPath: string) => {
+      events.push(`mkdir:${dirPath}`);
+      if (dirPath === targetPath) {
+        targetCreated = true;
+      }
+      return true;
+    });
+    vi.spyOn(client, 'list').mockImplementation(async (dirPath: string, refresh = false) => {
+      events.push(`list:${dirPath}:refresh=${refresh}`);
+      if (dirPath === parentDir && refresh && targetCreated) {
+        return { content: [{ name: hash, size: 0, is_dir: true }] };
+      }
+      if (dirPath === targetPath && refresh && offlineSubmitted) {
+        return {
+          content: [{ name: 'Chilled.2026.1080p.mkv', size: 2 * 1024 * 1024 * 1024, is_dir: false }]
+        };
+      }
+      return { content: [] };
+    });
+    vi.spyOn(client, 'addOfflineDownload').mockImplementation(async () => {
+      events.push(`addOfflineDownload:${targetPath}`);
+      offlineSubmitted = true;
+      return true;
+    });
+    vi.spyOn(client, 'getRawUrl').mockResolvedValue('https://pikpak.me/direct/chilled.mkv');
+
+    const resolver = new PlaybackResolver(client, {
+      ...mockConfig,
+      defaultDrive: 'PikPak',
+      pollTimeout: 2,
+      pollInterval: 40
+    });
+
+    const url = await resolver.resolvePlayUrl(hash, { type: 'movie' });
+    expect(url).toBe('https://pikpak.me/direct/chilled.mkv');
+
+    const mkdirTargetIdx = events.indexOf(`mkdir:${targetPath}`);
+    const parentRefreshIdx = events.indexOf(`list:${parentDir}:refresh=true`);
+    const addOfflineIdx = events.indexOf(`addOfflineDownload:${targetPath}`);
+
+    expect(mkdirTargetIdx).toBeGreaterThanOrEqual(0);
+    expect(parentRefreshIdx).toBeGreaterThan(mkdirTargetIdx);
+    expect(addOfflineIdx).toBeGreaterThan(parentRefreshIdx);
+
+    const postSubmitEvents = events.slice(addOfflineIdx + 1);
+    const firstTargetPollIdx = postSubmitEvents.indexOf(`list:${targetPath}:refresh=true`);
+    const postSubmitParentRefreshIdx = postSubmitEvents.indexOf(`list:${parentDir}:refresh=true`);
+
+    expect(firstTargetPollIdx).toBeGreaterThanOrEqual(0);
+    expect(postSubmitParentRefreshIdx === -1 || postSubmitParentRefreshIdx > firstTargetPollIdx).toBe(true);
+  });
+
+  it('still refreshes parent before addOfflineDownload when mkdir(targetPath) returns false', async () => {
+    const client = new OpenListClient('http://127.0.0.1:5244', 'mock-token');
+    const hash = 'mkdirfalsehash22222222222222222222222222';
+    const parentDir = '/PikPak/StremList';
+    const targetPath = `${parentDir}/${hash}`;
+    const events: string[] = [];
+    let offlineSubmitted = false;
+
+    vi.spyOn(client, 'getMountedDrives').mockResolvedValue(['PikPak']);
+    vi.spyOn(client, 'getOfflineTaskState').mockResolvedValue('none');
+    vi.spyOn(client, 'mkdir').mockImplementation(async (dirPath: string) => {
+      events.push(`mkdir:${dirPath}`);
+      return dirPath === parentDir;
+    });
+    vi.spyOn(client, 'list').mockImplementation(async (dirPath: string, refresh = false) => {
+      events.push(`list:${dirPath}:refresh=${refresh}`);
+      if (dirPath === parentDir && refresh) {
+        return { content: [{ name: hash, size: 0, is_dir: true }] };
+      }
+      if (dirPath === targetPath && refresh && offlineSubmitted) {
+        return {
+          content: [{ name: 'Healed.2026.1080p.mkv', size: 2 * 1024 * 1024 * 1024, is_dir: false }]
+        };
+      }
+      return { content: [] };
+    });
+    vi.spyOn(client, 'addOfflineDownload').mockImplementation(async () => {
+      events.push(`addOfflineDownload:${targetPath}`);
+      offlineSubmitted = true;
+      return true;
+    });
+    vi.spyOn(client, 'getRawUrl').mockResolvedValue('https://pikpak.me/direct/healed.mkv');
+
+    const resolver = new PlaybackResolver(client, {
+      ...mockConfig,
+      defaultDrive: 'PikPak',
+      pollTimeout: 2,
+      pollInterval: 40
+    });
+
+    const url = await resolver.resolvePlayUrl(hash, { type: 'movie' });
+    expect(url).toBe('https://pikpak.me/direct/healed.mkv');
+
+    const mkdirTargetIdx = events.indexOf(`mkdir:${targetPath}`);
+    const parentRefreshIdx = events.indexOf(`list:${parentDir}:refresh=true`);
+    const addOfflineIdx = events.indexOf(`addOfflineDownload:${targetPath}`);
+
+    expect(mkdirTargetIdx).toBeGreaterThanOrEqual(0);
+    expect(parentRefreshIdx).toBeGreaterThan(mkdirTargetIdx);
+    expect(addOfflineIdx).toBeGreaterThan(parentRefreshIdx);
+  });
+
+  it('recovers from an empty orphan hash folder when no offline task is active', async () => {
+    const client = new OpenListClient('http://127.0.0.1:5244', 'mock-token');
+    const hash = 'orphanhash333333333333333333333333333333';
+    const parentDir = '/PikPak/StremList';
+    const targetPath = `${parentDir}/${hash}`;
+    const events: string[] = [];
+    let offlineSubmitted = false;
+
+    vi.spyOn(client, 'getMountedDrives').mockResolvedValue(['PikPak']);
+    vi.spyOn(client, 'getOfflineTaskState').mockResolvedValue('failed');
+    const mkdirSpy = vi.spyOn(client, 'mkdir').mockImplementation(async (dirPath: string) => {
+      events.push(`mkdir:${dirPath}`);
+      return true;
+    });
+    vi.spyOn(client, 'list').mockImplementation(async (dirPath: string, refresh = false) => {
+      events.push(`list:${dirPath}:refresh=${refresh}`);
+      if (dirPath === parentDir) {
+        return { content: [{ name: hash, size: 0, is_dir: true }] };
+      }
+      if (dirPath === targetPath && refresh && offlineSubmitted) {
+        return {
+          content: [{ name: 'Recovered.2026.1080p.mkv', size: 2 * 1024 * 1024 * 1024, is_dir: false }]
+        };
+      }
+      return { content: [] };
+    });
+    const addOfflineSpy = vi.spyOn(client, 'addOfflineDownload').mockImplementation(async () => {
+      events.push(`addOfflineDownload:${targetPath}`);
+      offlineSubmitted = true;
+      return true;
+    });
+    vi.spyOn(client, 'getRawUrl').mockResolvedValue('https://pikpak.me/direct/recovered.mkv');
+
+    const resolver = new PlaybackResolver(client, {
+      ...mockConfig,
+      defaultDrive: 'PikPak',
+      pollTimeout: 2,
+      pollInterval: 40
+    });
+
+    const url = await resolver.resolvePlayUrl(hash, { type: 'movie' });
+    expect(url).toBe('https://pikpak.me/direct/recovered.mkv');
+    expect(addOfflineSpy).toHaveBeenCalledTimes(1);
+    expect(mkdirSpy).not.toHaveBeenCalledWith(targetPath);
+
+    const parentRefreshIdx = events.indexOf(`list:${parentDir}:refresh=true`);
+    const addOfflineIdx = events.indexOf(`addOfflineDownload:${targetPath}`);
+    expect(parentRefreshIdx).toBeGreaterThanOrEqual(0);
+    expect(addOfflineIdx).toBeGreaterThan(parentRefreshIdx);
+  });
+
+  it('does not submit duplicate addOfflineDownload when an empty folder has a running OpenList task', async () => {
+    const client = new OpenListClient('http://127.0.0.1:5244', 'mock-token');
+    const hash = 'runninghash44444444444444444444444444444';
+    const parentDir = '/PikPak/StremList';
+    const targetPath = `${parentDir}/${hash}`;
+    let targetRefreshCount = 0;
+
+    vi.spyOn(client, 'getMountedDrives').mockResolvedValue(['PikPak']);
+    vi.spyOn(client, 'getOfflineTaskState').mockResolvedValue('running');
+    vi.spyOn(client, 'mkdir').mockResolvedValue(true);
+    vi.spyOn(client, 'list').mockImplementation(async (dirPath: string, refresh = false) => {
+      if (dirPath === parentDir) {
+        return { content: [{ name: hash, size: 0, is_dir: true }] };
+      }
+      if (dirPath === targetPath && refresh) {
+        targetRefreshCount++;
+        if (targetRefreshCount >= 3) {
+          return {
+            content: [{ name: 'StillRunning.2026.1080p.mkv', size: 2 * 1024 * 1024 * 1024, is_dir: false }]
+          };
+        }
+      }
+      return { content: [] };
+    });
+    const addOfflineSpy = vi.spyOn(client, 'addOfflineDownload').mockResolvedValue(true);
+    vi.spyOn(client, 'getRawUrl').mockResolvedValue('https://pikpak.me/direct/stillrunning.mkv');
+
+    const resolver = new PlaybackResolver(client, {
+      ...mockConfig,
+      defaultDrive: 'PikPak',
+      pollTimeout: 2,
+      pollInterval: 40
+    });
+
+    const url = await resolver.resolvePlayUrl(hash, { type: 'movie' });
+    expect(url).toBe('https://pikpak.me/direct/stillrunning.mkv');
+    expect(addOfflineSpy).not.toHaveBeenCalled();
+  });
+
+  it('clears recentOfflineTasks dedup lock and re-submits when the recent OpenList task failed', async () => {
+    const client = new OpenListClient('http://127.0.0.1:5244', 'mock-token');
+    const hash = 'failedretryhash5555555555555555555555555';
+    const parentDir = '/PikPak/StremList';
+    const targetPath = `${parentDir}/${hash}`;
+    let submitCount = 0;
+
+    vi.spyOn(client, 'getMountedDrives').mockResolvedValue(['PikPak']);
+    vi.spyOn(client, 'getOfflineTaskState').mockResolvedValue('failed');
+    vi.spyOn(client, 'mkdir').mockResolvedValue(true);
+    vi.spyOn(client, 'list').mockImplementation(async (dirPath: string, refresh = false) => {
+      if (dirPath === parentDir && submitCount >= 1) {
+        return { content: [{ name: hash, size: 0, is_dir: true }] };
+      }
+      if (dirPath === targetPath && refresh && submitCount >= 2) {
+        return {
+          content: [{ name: 'Retried.2026.1080p.mkv', size: 2 * 1024 * 1024 * 1024, is_dir: false }]
+        };
+      }
+      return { content: [] };
+    });
+    const addOfflineSpy = vi.spyOn(client, 'addOfflineDownload').mockImplementation(async () => {
+      submitCount++;
+      return true;
+    });
+    vi.spyOn(client, 'getRawUrl').mockResolvedValue('https://pikpak.me/direct/retried.mkv');
+
+    const resolver = new PlaybackResolver(client, {
+      ...mockConfig,
+      defaultDrive: 'PikPak',
+      pollTimeout: 0.2,
+      pollInterval: 40
+    });
+
+    await expect(resolver.resolvePlayUrl(hash, { type: 'movie' })).rejects.toThrow(
+      'OFFLINE_DOWNLOAD_TIMEOUT'
+    );
+    expect(addOfflineSpy).toHaveBeenCalledTimes(1);
+
+    const url = await resolver.resolvePlayUrl(hash, { type: 'movie' });
+    expect(url).toBe('https://pikpak.me/direct/retried.mkv');
+    expect(addOfflineSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('OpenListClient.getOfflineTaskState classifies running, failed, stale failed, succeeded, and unknown states', async () => {
+    const client = new OpenListClient('http://127.0.0.1:5244', 'mock-token');
+    const hash = '85a8aa79cd4c3a31a8206d09c1a5d723dc41bb16';
+    const httpGetSpy = vi.spyOn((client as any).http, 'get');
+
+    // running
+    httpGetSpy.mockImplementation(async (endpoint: string) => {
+      if (endpoint === '/api/task/offline_download/undone') {
+        return {
+          data: {
+            code: 200,
+            data: [{ name: `download magnet:?xt=urn:btih:${hash.toUpperCase()}`, state: 1, error: '' }]
+          }
+        };
+      }
+      return { data: { code: 200, data: [] } };
+    });
+    expect(await client.getOfflineTaskState(hash)).toBe('running');
+
+    // failed (state 7)
+    const now = Date.now();
+    httpGetSpy.mockImplementation(async (endpoint: string) => {
+      if (endpoint === '/api/task/offline_download/undone') {
+        return { data: { code: 200, data: [] } };
+      }
+      return {
+        data: {
+          code: 200,
+          data: [
+            {
+              name: `download magnet:?xt=urn:btih:${hash}`,
+              state: 7,
+              error: 'ErrorCode: 3 ,Error: file_duplicated_name',
+              start_time: new Date(now).toISOString(),
+              end_time: new Date(now + 300).toISOString()
+            }
+          ]
+        }
+      };
+    });
+    expect(await client.getOfflineTaskState(hash, now - 1000)).toBe('failed');
+
+    // stale failed strictly older than sinceTimestamp - 5000
+    expect(await client.getOfflineTaskState(hash, now + 10000)).toBe('none');
+
+    // succeeded (state 2, empty error)
+    httpGetSpy.mockImplementation(async (endpoint: string) => {
+      if (endpoint === '/api/task/offline_download/undone') {
+        return { data: { code: 200, data: [] } };
+      }
+      return {
+        data: {
+          code: 200,
+          data: [
+            {
+              name: `download magnet:?xt=urn:btih:${hash}`,
+              state: 2,
+              error: '',
+              end_time: new Date(now).toISOString()
+            }
+          ]
+        }
+      };
+    });
+    expect(await client.getOfflineTaskState(hash, now - 1000)).toBe('succeeded');
+
+    // unknown on non-200 code
+    httpGetSpy.mockResolvedValue({ data: { code: 401, message: 'unauthorized' } });
+    expect(await client.getOfflineTaskState(hash)).toBe('unknown');
+
+    // unknown on network error
+    httpGetSpy.mockRejectedValue(new Error('network error'));
+    expect(await client.getOfflineTaskState(hash)).toBe('unknown');
+  });
 });

@@ -3,6 +3,8 @@ import { FileItem } from '../matcher/file-matcher.js';
 import { OpenListApiResponse, OpenListListData, OpenListGetData } from '../../types/openlist.js';
 import { saveConfigToEnv } from '../../config.js';
 
+export type OfflineTaskState = 'running' | 'failed' | 'succeeded' | 'none' | 'unknown';
+
 export function normalizeToolName(drive: string): string {
   const lower = drive.toLowerCase();
   if (lower === 'pikpak') return 'PikPak';
@@ -581,6 +583,69 @@ export class OpenListClient {
       hasContent: true,
       expiresAt: Date.now() + OpenListClient.CONTENT_POSITIVE_TTL_MS
     });
+  }
+
+  async getOfflineTaskState(infoHash: string, sinceTimestamp?: number): Promise<OfflineTaskState> {
+    const normHash = infoHash.toLowerCase().trim();
+    if (!normHash) return 'none';
+
+    try {
+      const undoneRes = await this.http.get('/api/task/offline_download/undone', { timeout: 3000 });
+      if (undoneRes.data?.code !== 200 || !Array.isArray(undoneRes.data?.data)) {
+        return 'unknown';
+      }
+      const isRunning = undoneRes.data.data.some((item: any) =>
+        String(item?.name || '').toLowerCase().includes(normHash)
+      );
+      if (isRunning) {
+        return 'running';
+      }
+
+      const doneRes = await this.http.get('/api/task/offline_download/done', { timeout: 3000 });
+      if (doneRes.data?.code !== 200 || !Array.isArray(doneRes.data?.data)) {
+        return 'unknown';
+      }
+
+      const matching = doneRes.data.data.filter((item: any) => {
+        if (!String(item?.name || '').toLowerCase().includes(normHash)) {
+          return false;
+        }
+        if (sinceTimestamp !== undefined) {
+          const ts = Date.parse(String(item?.end_time || item?.start_time || ''));
+          if (Number.isFinite(ts) && ts < sinceTimestamp - 5000) {
+            return false;
+          }
+        }
+        return true;
+      });
+
+      if (matching.length === 0) {
+        return 'none';
+      }
+
+      let latest = matching[0];
+      let latestTs = Date.parse(String(latest?.end_time || latest?.start_time || '')) || 0;
+      for (let i = 1; i < matching.length; i++) {
+        const candidate = matching[i];
+        const ts = Date.parse(String(candidate?.end_time || candidate?.start_time || '')) || 0;
+        if (ts >= latestTs) {
+          latest = candidate;
+          latestTs = ts;
+        }
+      }
+
+      const state = Number(latest?.state);
+      const errMsg = String(latest?.error || '').trim();
+      if (state === 2 && !errMsg) {
+        return 'succeeded';
+      }
+      if ([4, 5, 6, 7].includes(state) || Boolean(errMsg)) {
+        return 'failed';
+      }
+      return 'none';
+    } catch {
+      return 'unknown';
+    }
   }
 
   async addOfflineDownload(path: string, urls: string[], tool?: string): Promise<boolean> {

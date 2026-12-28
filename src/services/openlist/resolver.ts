@@ -384,10 +384,11 @@ export class PlaybackResolver {
     const normHash = infoHash.toLowerCase().trim();
 
     let existingHashDrive: string | null = null;
+    let emptyHashDrive: string | null = null;
     const RECENT_TASK_TTL_MS = 15 * 60 * 1000; // 15 minutes deduplication window
     const lastSubmitted = recentOfflineTasks.get(normHash);
     const nowTs = Date.now();
-    const isRecentTask = Boolean(lastSubmitted && nowTs - lastSubmitted < RECENT_TASK_TTL_MS);
+    let isRecentTask = Boolean(lastSubmitted && nowTs - lastSubmitted < RECENT_TASK_TTL_MS);
     if (lastSubmitted && !isRecentTask) {
       recentOfflineTasks.delete(normHash);
     }
@@ -400,7 +401,8 @@ export class PlaybackResolver {
       const cachedScan = await this.scanPlayableInPath(drivePath, target, false);
       let matched = cachedScan.matched;
       let matchedCandidates = cachedScan.candidates;
-      let hashDirExists = cachedScan.hasEntries;
+      let hasEntries = cachedScan.hasEntries;
+      let hashDirExists = hasEntries;
 
       if (!matched && !hashDirExists && !isRecentTask) {
         const parentListing = await this.client.list(parentDir, false).catch(() => ({ content: [] }));
@@ -416,18 +418,24 @@ export class PlaybackResolver {
           `[Resolver] 🔄 Target file not found in cached listing for "${drive}". Forcing live refresh on ${drivePath}...`
         );
         if (!hashDirExists) {
-          await this.client.list(parentDir, true).catch(() => {});
+          const liveParent = await this.client.list(parentDir, true).catch(() => ({ content: [] }));
+          hashDirExists = (liveParent.content || []).some(
+            (item) => item.is_dir && item.name.toLowerCase().trim() === normHash
+          );
         }
         const liveScan = await this.scanPlayableInPath(drivePath, target, true);
         matched = liveScan.matched;
         matchedCandidates = liveScan.candidates;
         if (liveScan.hasEntries) {
+          hasEntries = true;
           hashDirExists = true;
         }
       }
 
-      if (hashDirExists && !existingHashDrive) {
+      if (hasEntries && !existingHashDrive) {
         existingHashDrive = drive;
+      } else if (hashDirExists && !hasEntries && !emptyHashDrive) {
+        emptyHashDrive = drive;
       }
 
       if (matched) {
@@ -462,11 +470,17 @@ export class PlaybackResolver {
     }
 
     // 3. Cache Miss vs Existing Incomplete Folder:
-    // If the hash folder already exists on a drive, never submit a duplicate offline task.
+    // If the hash folder already exists with entries on a drive, never submit a duplicate offline task.
     const isExistingFolderRetry = Boolean(existingHashDrive);
     const targetDrive = existingHashDrive || primaryDrive;
     const targetPath = this.getDrivePath(targetDrive, infoHash);
     const parentPrimary = `/${targetDrive}/StremList`;
+    const emptyDirExistsOnTarget = Boolean(
+      !isExistingFolderRetry &&
+      emptyHashDrive &&
+      emptyHashDrive.toLowerCase() === targetDrive.toLowerCase()
+    );
+    let hashDirSeenInParent = isExistingFolderRetry;
 
     if (isExistingFolderRetry) {
       console.log(
@@ -474,15 +488,54 @@ export class PlaybackResolver {
       );
     } else {
       console.log(`[Resolver] ⏳ Cache MISS across all drives. Starting offline download on DEFAULT_DRIVE "${targetDrive}"...`);
-      // Ensure parent /StremList directory exists
-      await this.client.mkdir(parentPrimary).catch(() => {});
 
+      let skipSubmission = false;
       if (isRecentTask && lastSubmitted) {
-        const elapsedAgo = Math.round((nowTs - lastSubmitted) / 1000);
-        console.log(
-          `[Resolver] ⏳ Offline task for ${infoHash} was already submitted ${elapsedAgo}s ago. Skipping duplicate submission to cloud drive and proceeding to poll...`
+        const taskState = (await this.client.getOfflineTaskState?.(normHash, lastSubmitted)) ?? 'unknown';
+        if (taskState === 'failed') {
+          console.warn(
+            `[Resolver] ⚠️ Previous offline task for ${infoHash} failed in OpenList. Clearing dedup lock and re-submitting...`
+          );
+          recentOfflineTasks.delete(normHash);
+          isRecentTask = false;
+        } else {
+          const elapsedAgo = Math.round((nowTs - lastSubmitted) / 1000);
+          console.log(
+            `[Resolver] ⏳ Offline task for ${infoHash} was already submitted ${elapsedAgo}s ago. Skipping duplicate submission to cloud drive and proceeding to poll...`
+          );
+          skipSubmission = true;
+          hashDirSeenInParent = emptyDirExistsOnTarget;
+        }
+      } else if (emptyDirExistsOnTarget) {
+        const taskState = (await this.client.getOfflineTaskState?.(normHash)) ?? 'unknown';
+        if (taskState === 'running') {
+          console.log(
+            `[Resolver] ⏳ Empty folder exists on "${targetDrive}" (${targetPath}) and an offline task is still running in OpenList. Proceeding to poll...`
+          );
+          skipSubmission = true;
+          hashDirSeenInParent = true;
+        } else {
+          console.log(
+            `[Resolver] 🔄 Empty orphan folder found on "${targetDrive}" (${targetPath}) with no active offline task (state: ${taskState}). Re-submitting offline download...`
+          );
+        }
+      }
+
+      if (!skipSubmission) {
+        // Ensure parent /StremList directory exists
+        await this.client.mkdir(parentPrimary).catch(() => {});
+
+        // Pre-create the target hash directory and refresh parentPrimary BEFORE submitting
+        // the offline download so OpenList caches the real cloud folder ID and never races
+        // with our polling loop's parent refresh (which triggers PikPak file_duplicated_name).
+        if (!emptyDirExistsOnTarget) {
+          await this.client.mkdir(targetPath).catch(() => false);
+        }
+        const parentListing = await this.client.list(parentPrimary, true).catch(() => ({ content: [] }));
+        hashDirSeenInParent = (parentListing.content || []).some(
+          (item) => item.is_dir && item.name.toLowerCase().trim() === normHash
         );
-      } else {
+
         let magnetUrl = `magnet:?xt=urn:btih:${infoHash}`;
         if (target.title) {
           const cleanTitle = target.title.replace(/[\r\n\t]/g, ' ').trim();
@@ -508,7 +561,6 @@ export class PlaybackResolver {
     const intervalMs = this.config.pollInterval || 1500;
     const startTime = Date.now();
     let pollAttempts = 0;
-    let hashDirSeenInParent = isExistingFolderRetry;
 
     return new Promise<string>((resolve, reject) => {
       let isAborted = false;
