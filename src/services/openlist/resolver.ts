@@ -48,6 +48,14 @@ const playUrlCache = new Map<string, CachedPlayUrl>();
 const inFlightResolutions = new Map<string, InFlightEntry>();
 const recentOfflineTasks = new Map<string, number>(); // infoHash -> timestamp
 
+function hostOfUrl(url: string): string {
+  try {
+    return new URL(url).host.toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
 export function clearPlayUrlCache(): void {
   playUrlCache.clear();
   inFlightResolutions.clear();
@@ -135,16 +143,15 @@ export class PlaybackResolver {
     const now = Date.now();
 
     // 1. Check in-memory URL cache (10 minutes TTL) to prevent hammering OpenList & PikPak
+    const cachedEntry = playUrlCache.get(cacheKey);
+    const avoidHost = bypassCache && cachedEntry ? hostOfUrl(cachedEntry.url) || undefined : undefined;
     if (bypassCache) {
       playUrlCache.delete(cacheKey);
-    } else {
-      const cachedEntry = playUrlCache.get(cacheKey);
-      if (cachedEntry && cachedEntry.expiresAt > now) {
-        console.log(
-          `[Resolver] ⚡ Returning cached play URL for ${infoHash} (expires in ${Math.round((cachedEntry.expiresAt - now) / 1000)}s)`
-        );
-        return cachedEntry.url;
-      }
+    } else if (cachedEntry && cachedEntry.expiresAt > now) {
+      console.log(
+        `[Resolver] ⚡ Returning cached play URL for ${infoHash} (expires in ${Math.round((cachedEntry.expiresAt - now) / 1000)}s)`
+      );
+      return cachedEntry.url;
     }
 
     // 2. Coalesce concurrent in-flight resolutions with reference-counted abort
@@ -172,7 +179,7 @@ export class PlaybackResolver {
             }
           }
         },
-        { bypassCache }
+        { bypassCache, avoidHost }
       );
       entry = {
         promise: resolutionPromise,
@@ -226,19 +233,38 @@ export class PlaybackResolver {
     matched: PlayableCandidateItem,
     candidates: PlayableCandidateItem[],
     target: MatchTarget,
-    bypassCache: boolean
+    bypassCache: boolean,
+    avoidHost?: string
   ): Promise<string | null> {
     if (!isPikPakPath(matched.fullPath)) {
       return await this.client.getRawUrl(matched.fullPath, { bypassCache });
     }
 
     // Avoid prematurely caching unverified PikPak URLs so cold-file retries always see live state
-    const rawUrl = await this.client.getRawUrl(matched.fullPath, {
+    let rawUrl = await this.client.getRawUrl(matched.fullPath, {
       bypassCache: true,
       skipCacheWrite: true
     });
     if (!rawUrl) {
       return null;
+    }
+
+    if (bypassCache && avoidHost && isPikPakCdnUrl(rawUrl) && hostOfUrl(rawUrl) === avoidHost) {
+      console.log(
+        `[PikPak] Refresh landed on same host ${avoidHost}, requesting one alternate CDN node...`
+      );
+      this.client.evictRawUrl(matched.fullPath);
+      const retryUrl = await this.client.getRawUrl(matched.fullPath, {
+        bypassCache: true,
+        skipCacheWrite: true
+      });
+      if (retryUrl) {
+        rawUrl = retryUrl;
+        const rotatedHost = hostOfUrl(rawUrl);
+        if (rotatedHost && rotatedHost !== avoidHost) {
+          console.log(`[PikPak] Rotated CDN host: ${avoidHost} -> ${rotatedHost}`);
+        }
+      }
     }
 
     if (!isPikPakCdnUrl(rawUrl)) {
@@ -367,9 +393,10 @@ export class PlaybackResolver {
     infoHash: string,
     target: MatchTarget,
     onAbort?: (abortHandler: () => void) => void,
-    options?: { bypassCache?: boolean }
+    options?: { bypassCache?: boolean; avoidHost?: string }
   ): Promise<string> {
     const bypassCache = Boolean(options?.bypassCache);
+    const avoidHost = options?.avoidHost;
     const mountedDrives = await this.client.getMountedDrives(false, this.config.pikpakActivateMount);
     const primaryDrive = normalizeDriveName(this.config.defaultDrive || '115');
 
@@ -440,7 +467,13 @@ export class PlaybackResolver {
 
       if (matched) {
         console.log(`[Resolver] ⚡ Cache HIT in drive "${drive}"! Found: ${matched.file.name}`);
-        const rawUrl = await this.resolveVerifiedRawUrl(matched, matchedCandidates, target, bypassCache);
+        const rawUrl = await this.resolveVerifiedRawUrl(
+          matched,
+          matchedCandidates,
+          target,
+          bypassCache,
+          avoidHost
+        );
         if (rawUrl) {
           console.log(`[Resolver] 🚀 Direct URL retrieved: ${rawUrl}`);
           return rawUrl;
@@ -459,7 +492,8 @@ export class PlaybackResolver {
             titleCached.matched,
             titleCached.candidates,
             target,
-            bypassCache
+            bypassCache,
+            avoidHost
           );
           if (rawUrl) {
             console.log(`[Resolver] 🚀 Direct URL retrieved: ${rawUrl}`);
@@ -630,7 +664,8 @@ export class PlaybackResolver {
               readyFile,
               readyCandidates,
               target,
-              bypassCache
+              bypassCache,
+              avoidHost
             );
             if (rawUrl) {
               console.log(`[Resolver] 🚀 302 Redirect URL ready: ${rawUrl}`);

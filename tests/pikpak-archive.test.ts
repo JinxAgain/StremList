@@ -378,4 +378,152 @@ describe('PikPak Archive Auto-Activation & Pre-Warming', () => {
     });
     expect(activatedE4).toBe(1);
   });
+
+  describe('bypassCache CDN host rotation', () => {
+    it('rotates away from previous cached host when refresh lands on same host', async () => {
+      const serverA = await startServer((_req, res) => {
+        res.writeHead(206, {
+          'Content-Type': 'application/octet-stream',
+          'X-Oss-Storage-Class': 'Archive',
+          'X-Xos-Err-Desc': '0'
+        });
+        res.end(Buffer.from([0x1a, 0x45, 0xdf, 0xa3]));
+      });
+      servers.push(serverA);
+
+      const serverB = await startServer((_req, res) => {
+        res.writeHead(206, {
+          'Content-Type': 'application/octet-stream',
+          'X-Oss-Storage-Class': 'Archive',
+          'X-Xos-Err-Desc': '0'
+        });
+        res.end(Buffer.from([0x1a, 0x45, 0xdf, 0xa3]));
+      });
+      servers.push(serverB);
+
+      const urlA = `${serverA.url}/download/?fileid=f1`;
+      const urlB = `${serverB.url}/download/?fileid=f1`;
+
+      const module = await import('../src/services/openlist/pikpak-archive.js');
+      vi.spyOn(module, 'isPikPakCdnUrl').mockReturnValue(true);
+
+      const client = new OpenListClient('http://127.0.0.1:5244', 'mock-token');
+      vi.spyOn(client, 'getMountedDrives').mockResolvedValue(['PikPak']);
+      vi.spyOn(client, 'list').mockResolvedValue({
+        content: [{ name: 'Movie.1985.1080p.mkv', size: 7_000_000_000, is_dir: false }]
+      });
+      const evictSpy = vi.spyOn(client, 'evictRawUrl');
+      const getRawUrlSpy = vi
+        .spyOn(client, 'getRawUrl')
+        .mockResolvedValueOnce(urlA) // initial resolve -> cached
+        .mockResolvedValueOnce(urlA) // bypassCache 1st try -> same host as cached urlA
+        .mockResolvedValueOnce(urlB); // retry -> rotated host urlB
+
+      const resolver = new PlaybackResolver(client, { ...baseConfig, pikpakPrewarmNext: 0 });
+      const first = await resolver.resolvePlayUrl('rotatehash1', { type: 'movie' });
+      expect(first).toBe(urlA);
+      expect(getRawUrlSpy).toHaveBeenCalledTimes(1);
+
+      const refreshed = await resolver.resolvePlayUrl(
+        'rotatehash1',
+        { type: 'movie' },
+        undefined,
+        { bypassCache: true }
+      );
+      expect(refreshed).toBe(urlB);
+      expect(evictSpy).toHaveBeenCalled();
+      expect(getRawUrlSpy).toHaveBeenCalledTimes(3);
+
+      // Subsequent normal request must hit the new 10-minute cached urlB
+      const cachedAfter = await resolver.resolvePlayUrl('rotatehash1', { type: 'movie' });
+      expect(cachedAfter).toBe(urlB);
+      expect(getRawUrlSpy).toHaveBeenCalledTimes(3);
+    });
+
+    it('caps same-host retry to exactly one extra attempt', async () => {
+      const serverA = await startServer((_req, res) => {
+        res.writeHead(206, {
+          'Content-Type': 'application/octet-stream',
+          'X-Oss-Storage-Class': 'Archive',
+          'X-Xos-Err-Desc': '0'
+        });
+        res.end(Buffer.from([0x1a, 0x45, 0xdf, 0xa3]));
+      });
+      servers.push(serverA);
+
+      const urlA = `${serverA.url}/download/?fileid=f2`;
+      const module = await import('../src/services/openlist/pikpak-archive.js');
+      vi.spyOn(module, 'isPikPakCdnUrl').mockReturnValue(true);
+
+      const client = new OpenListClient('http://127.0.0.1:5244', 'mock-token');
+      vi.spyOn(client, 'getMountedDrives').mockResolvedValue(['PikPak']);
+      vi.spyOn(client, 'list').mockResolvedValue({
+        content: [{ name: 'Movie.1985.1080p.mkv', size: 7_000_000_000, is_dir: false }]
+      });
+      const getRawUrlSpy = vi.spyOn(client, 'getRawUrl').mockResolvedValue(urlA);
+
+      const resolver = new PlaybackResolver(client, { ...baseConfig, pikpakPrewarmNext: 0 });
+      await resolver.resolvePlayUrl('rotatehash2', { type: 'movie' });
+      expect(getRawUrlSpy).toHaveBeenCalledTimes(1);
+
+      const refreshed = await resolver.resolvePlayUrl(
+        'rotatehash2',
+        { type: 'movie' },
+        undefined,
+        { bypassCache: true }
+      );
+      expect(refreshed).toBe(urlA);
+      // 1 initial + 1 bypass attempt + 1 same-host retry = 3 total
+      expect(getRawUrlSpy).toHaveBeenCalledTimes(3);
+    });
+
+    it('skips extra retry when refresh immediately returns a different host', async () => {
+      const serverA = await startServer((_req, res) => {
+        res.writeHead(206, {
+          'Content-Type': 'application/octet-stream',
+          'X-Oss-Storage-Class': 'Archive',
+          'X-Xos-Err-Desc': '0'
+        });
+        res.end(Buffer.from([0x1a, 0x45, 0xdf, 0xa3]));
+      });
+      servers.push(serverA);
+
+      const serverB = await startServer((_req, res) => {
+        res.writeHead(206, {
+          'Content-Type': 'application/octet-stream',
+          'X-Oss-Storage-Class': 'Archive',
+          'X-Xos-Err-Desc': '0'
+        });
+        res.end(Buffer.from([0x1a, 0x45, 0xdf, 0xa3]));
+      });
+      servers.push(serverB);
+
+      const urlA = `${serverA.url}/download/?fileid=f3`;
+      const urlB = `${serverB.url}/download/?fileid=f3`;
+
+      const module = await import('../src/services/openlist/pikpak-archive.js');
+      vi.spyOn(module, 'isPikPakCdnUrl').mockReturnValue(true);
+
+      const client = new OpenListClient('http://127.0.0.1:5244', 'mock-token');
+      vi.spyOn(client, 'getMountedDrives').mockResolvedValue(['PikPak']);
+      vi.spyOn(client, 'list').mockResolvedValue({
+        content: [{ name: 'Movie.1985.1080p.mkv', size: 7_000_000_000, is_dir: false }]
+      });
+      const getRawUrlSpy = vi
+        .spyOn(client, 'getRawUrl')
+        .mockResolvedValueOnce(urlA)
+        .mockResolvedValueOnce(urlB);
+
+      const resolver = new PlaybackResolver(client, { ...baseConfig, pikpakPrewarmNext: 0 });
+      await resolver.resolvePlayUrl('rotatehash3', { type: 'movie' });
+      const refreshed = await resolver.resolvePlayUrl(
+        'rotatehash3',
+        { type: 'movie' },
+        undefined,
+        { bypassCache: true }
+      );
+      expect(refreshed).toBe(urlB);
+      expect(getRawUrlSpy).toHaveBeenCalledTimes(2);
+    });
+  });
 });

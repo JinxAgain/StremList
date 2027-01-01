@@ -81,6 +81,7 @@ export class OpenListClient {
   private static lastKnownDrives: string[] | null = null;
   private static mountedDrivesInFlight: Promise<string[]> | null = null;
   private static detectedPikPakActivateMount: { mount: string | null; expiresAt: number } | null = null;
+  private static activateMountConfigWarned = false;
 
   private static cachedHashDrivesCache: {
     map: Map<string, Set<string>>;
@@ -133,6 +134,33 @@ export class OpenListClient {
     return entry?.hasContent;
   }
 
+  private warnIfActivateMountMisconfigured(storages: any[], detected: string | null): void {
+    if (detected || OpenListClient.activateMountConfigWarned) return;
+    const pikpakEntries = storages
+      .filter((storage) => !storage?.disabled && storage?.mount_path && isPikPakStorage(storage))
+      .map((storage) => {
+        const addition = parseStorageAddition(storage.addition);
+        const disableMediaLink = Boolean(
+          storage.disable_media_link !== undefined
+            ? storage.disable_media_link
+            : addition.disable_media_link
+        );
+        return {
+          mount: cleanMountPath(String(storage.mount_path)),
+          disableMediaLink
+        };
+      })
+      .filter((entry) => entry.mount.length > 0);
+    if (pikpakEntries.length < 2) return;
+    if (pikpakEntries.some((entry) => entry.disableMediaLink)) return;
+    const suspect = pikpakEntries.find((entry) => /activate|fetch|cold/i.test(entry.mount));
+    if (!suspect) return;
+    OpenListClient.activateMountConfigWarned = true;
+    console.warn(
+      `[OpenList] PikPak mount "/${suspect.mount}" has "Disable media link" turned off, so automatic archive activation is disabled and it is being scanned as a playback drive. Re-enable "Disable media link" on "/${suspect.mount}" in OpenList.`
+    );
+  }
+
   async getPikPakActivateMount(configuredMount?: string, forceRefresh = false): Promise<string | null> {
     const explicit = configuredMount ? cleanMountPath(configuredMount) : '';
     if (explicit) {
@@ -152,6 +180,7 @@ export class OpenListClient {
       const res = await this.http.get('/api/admin/storage/list', { timeout: 4000 });
       if (res.data?.code === 200 && Array.isArray(res.data.data?.content)) {
         const mount = detectActivateMountFromStorages(res.data.data.content);
+        this.warnIfActivateMountMisconfigured(res.data.data.content, mount);
         OpenListClient.detectedPikPakActivateMount = {
           mount,
           expiresAt: Date.now() + OpenListClient.MOUNTED_DRIVES_TTL_MS
@@ -189,9 +218,11 @@ export class OpenListClient {
         const res = await this.http.get('/api/admin/storage/list', { timeout: 4000 });
         if (res.data?.code === 200 && Array.isArray(res.data.data?.content)) {
           const storages = res.data.data.content;
-          activateMount = explicitActivate || detectActivateMountFromStorages(storages);
+          const detectedActivate = detectActivateMountFromStorages(storages);
+          this.warnIfActivateMountMisconfigured(storages, detectedActivate);
+          activateMount = explicitActivate || detectedActivate;
           OpenListClient.detectedPikPakActivateMount = {
-            mount: detectActivateMountFromStorages(storages),
+            mount: detectedActivate,
             expiresAt: Date.now() + OpenListClient.MOUNTED_DRIVES_TTL_MS
           };
           for (const storage of storages) {
@@ -740,6 +771,7 @@ export class OpenListClient {
     OpenListClient.lastKnownDrives = null;
     OpenListClient.mountedDrivesInFlight = null;
     OpenListClient.detectedPikPakActivateMount = null;
+    OpenListClient.activateMountConfigWarned = false;
     OpenListClient.cachedHashDrivesCache = null;
     OpenListClient.lastKnownHashDrives = null;
     OpenListClient.cachedHashDrivesInFlight = null;
